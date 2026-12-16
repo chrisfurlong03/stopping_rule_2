@@ -12,6 +12,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from . import config as C
+from . import evaluate as E
 from . import features as F
 
 CAL_METHODS = ("sigmoid", "isotonic")
@@ -43,22 +44,60 @@ def best_threshold(y, p):
     return float(THRESHOLDS[int(np.argmax(pss_curve(y, p)))])
 
 
-def fit_fold_group(X_tr, y_tr, g_tr):
-    """Choose calibration method + threshold by inner CV; fit final model."""
-    outer = list(GroupKFold(n_splits=C.INNER_FOLDS).split(X_tr, y_tr, g_tr))
+def train_sample(rows: pd.DataFrame, post_days: int) -> np.ndarray:
+    """Pre-onset wet-spell days plus those 1..post_days after the true onset."""
+    since = rows["t"] - rows["true_onset"]
+    post = (rows["true_onset"] >= 0) & (since > 0) & (since <= post_days)
+    return (rows["pre_onset"] | post).to_numpy()
+
+
+def choose_rules(y, p, pre, seasons: E.Seasons, lams=C.FALSE_ONSET_COST_DAYS_GRID,
+                 decays=C.RULE_DECAYS) -> dict[str, tuple[float, float]]:
+    """Declaration rules {name: (threshold, decay)} from inner-CV predictions.
+
+    pss: threshold maximizing PSS on pre-onset rows (runs 1-2).
+    cost{lam}: constant threshold minimizing the simulated season cost.
+    cost{lam}_decay: threshold and decay jointly minimizing it.
+    """
+    rules = {"pss": (best_threshold(y[pre], p[pre]), 1.0)}
+    ps = seasons.sorted(p)
+    best = {}
+    for decay in decays:
+        req = ps / decay ** seasons.k  # declare where req >= threshold
+        for thr in THRESHOLDS:
+            false, late = seasons.false_and_late(req >= thr)
+            for lam in lams:
+                c = E.stop_cost(false, late, lam)
+                for key, ok in ((f"cost{lam}", decay == 1.0), (f"cost{lam}_decay", True)):
+                    if ok and (key not in best or c < best[key][0]):
+                        best[key] = (c, float(thr), float(decay))
+    rules.update({k: (v[1], v[2]) for k, v in sorted(best.items())})
+    return rules
+
+
+def fit_fold_group(X, y, g, fit, pre, rows):
+    """Fit one feature group on the training years.
+
+    X, y, g (year), rows cover every wet-spell day of the training years; the
+    model is fitted on `fit` rows only. Calibration method (lowest Brier on
+    fit rows) and declaration rules come from year-grouped inner CV, which
+    predicts all rows so the stopping rule can be simulated.
+    """
+    inner = list(GroupKFold(n_splits=C.INNER_FOLDS).split(X, y, g))
     best = None
     for method in CAL_METHODS:
-        oof = np.zeros(len(y_tr))
-        for tr, va in outer:
-            m = calibrated(method, X_tr[tr], y_tr[tr], g_tr[tr], n_splits=C.INNER_FOLDS - 1)
-            oof[va] = m.predict_proba(X_tr[va])[:, 1]
-        bs = np.mean((oof - y_tr) ** 2)
+        oof = np.zeros(len(y))
+        for tr, va in inner:
+            trf = tr[fit[tr]]
+            m = calibrated(method, X[trf], y[trf], g[trf], n_splits=C.INNER_FOLDS - 1)
+            oof[va] = m.predict_proba(X[va])[:, 1]
+        bs = np.mean((oof[fit] - y[fit]) ** 2)
         if best is None or bs < best[1]:
             best = (method, bs, oof)
     method, _, oof = best
-    thr = best_threshold(y_tr, oof)
-    model = calibrated(method, X_tr, y_tr, g_tr)
-    return model, method, thr
+    rules = choose_rules(y, oof, pre, E.Seasons(rows))
+    model = calibrated(method, X[fit], y[fit], g[fit])
+    return model, method, rules
 
 
 def coefficients(model, cols) -> pd.Series:
@@ -67,31 +106,42 @@ def coefficients(model, cols) -> pd.Series:
     return pd.Series(np.mean(coefs, axis=0), index=cols)
 
 
-def run_fold(base, clim, test_year, groups=F.GROUPS):
+ROW_COLS = ["year", "t", "ip", "y", "pre_onset", "true_onset"]
+
+
+def run_fold(base, clim, test_year, groups=F.GROUPS, post_days=C.POST_ONSET_TRAIN_DAYS,
+             primary=C.PRIMARY_RULE):
     rows = base["rows"]
     X = F.fold_design(rows, clim, base["ac"], test_year)
-    train = (rows["year"] != test_year).to_numpy() & rows["pre_onset"].to_numpy()
-    test = (rows["year"] == test_year).to_numpy()
+    tr = (rows["year"] != test_year).to_numpy()
+    test = ~tr
+    fit = train_sample(rows, post_days)
+    pre = rows["pre_onset"].to_numpy()
     y = rows["y"].to_numpy()
     g = rows["year"].to_numpy()
-    out = rows.loc[test, ["year", "t", "ip", "y", "pre_onset", "true_onset"]].copy()
+    rows_tr = rows.loc[tr, ROW_COLS]
+    out = rows.loc[test, ROW_COLS].copy()
     out["clim_p_success"] = X.loc[test, "clim_p_success"].to_numpy()
-    out["base_rate_train"] = y[train].mean()
+    out["base_rate_train"] = y[tr & pre].mean()  # climatology reference for the pre-onset set
     info, coefs = [], {}
     for name, cols in groups.items():
         Xa = X[cols].to_numpy()
-        model, method, thr = fit_fold_group(Xa[train], y[train], g[train])
+        model, method, rules = fit_fold_group(Xa[tr], y[tr], g[tr], fit[tr], pre[tr], rows_tr)
         out[f"p_{name}"] = model.predict_proba(Xa[test])[:, 1]
-        out[f"thr_{name}"] = thr
-        info.append({"test_year": test_year, "group": name, "method": method, "threshold": thr})
+        out[f"thr_{name}"], out[f"decay_{name}"] = rules[primary]
+        for r, (thr, dec) in rules.items():
+            out[f"thr_{name}__{r}"], out[f"decay_{name}__{r}"] = thr, dec
+            info.append({"test_year": test_year, "group": name, "method": method, "rule": r,
+                         "threshold": thr, "decay": dec, "primary": r == primary})
         coefs[name] = coefficients(model, cols)
     return out, info, coefs
 
 
-def cross_validate(base, years=C.MODEL_YEARS, n_jobs=-1):
+def cross_validate(base, years=C.MODEL_YEARS, n_jobs=-1, post_days=C.POST_ONSET_TRAIN_DAYS,
+                   primary=C.PRIMARY_RULE):
     clim = F.Climatology(base["ch"])
     res = Parallel(n_jobs=n_jobs, verbose=5)(
-        delayed(run_fold)(base, clim, y) for y in years
+        delayed(run_fold)(base, clim, y, post_days=post_days, primary=primary) for y in years
     )
     oof = pd.concat([r[0] for r in res], ignore_index=True)
     info = pd.DataFrame([i for r in res for i in r[1]])
@@ -101,14 +151,14 @@ def cross_validate(base, years=C.MODEL_YEARS, n_jobs=-1):
     return oof, info, coefs
 
 
-def fit_final(base, group="climo+obs+aifs"):
+def fit_final(base, group="climo+obs+aifs", post_days=C.POST_ONSET_TRAIN_DAYS):
     """Operational model trained on all model years (climatology from all years)."""
     clim = F.Climatology(base["ch"])
     rows = base["rows"]
     X = F.fold_design(rows, clim, base["ac"], test_year=-1)
     cols = F.GROUPS[group]
-    tr = rows["pre_onset"].to_numpy()
-    model, method, thr = fit_fold_group(
-        X.loc[tr, cols].to_numpy(), rows.loc[tr, "y"].to_numpy(), rows.loc[tr, "year"].to_numpy()
+    model, method, rules = fit_fold_group(
+        X[cols].to_numpy(), rows["y"].to_numpy(), rows["year"].to_numpy(),
+        train_sample(rows, post_days), rows["pre_onset"].to_numpy(), rows[ROW_COLS],
     )
-    return model, method, thr, cols
+    return model, method, rules, cols

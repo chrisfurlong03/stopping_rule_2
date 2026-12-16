@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -11,7 +12,8 @@ SHAPEFILE = DATA_DIR / "woreda_shapefile" / "manual_zones_woredas.shp"
 PROCESSED_DIR = DATA_DIR / "processed"
 CHIRPS_WOREDA = PROCESSED_DIR / "chirps_woreda.parquet"
 FEATURES_FILE = PROCESSED_DIR / "features.parquet"
-OUTPUT_DIR = ROOT / "outputs"
+# Override with SR2_OUTPUT_DIR to keep experiment runs apart (e.g. outputs/experiments/x).
+OUTPUT_DIR = Path(os.environ.get("SR2_OUTPUT_DIR", ROOT / "outputs")).resolve()
 
 AIFS_DIR = Path("/net/monsoon/cfurlong/stopping_rule2_variants/v1_aifs_ens_direct")
 AIFS_PATTERN = "ens_woreda_{year}.npz"
@@ -49,5 +51,25 @@ CLIM_HALF_WINDOW = 15  # +/- days for smoothing climatology along the season
 
 # --- Model ------------------------------------------------------------------
 INNER_FOLDS = 5
+# Training sample: wet-spell days on/before the true onset, plus wet-spell days
+# 1..POST_ONSET_TRAIN_DAYS after it. 0 = pre-onset only (runs 1-2);
+# SEASON_LEN = every wet-spell day of the season (run 3: whether a day is
+# "pre-onset" cannot be known at decision time, and training only on those days
+# made the model reject the wet days that follow a true onset).
+POST_ONSET_TRAIN_DAYS = SEASON_LEN
+
+# --- Stopping rule ----------------------------------------------------------
+# Season cost of a rule = lambda * false onset + days late, averaged over
+# woreda-years (never declared = declared on the last season day). lambda is
+# "how many days late one false onset is worth"; it is a user judgement, so
+# rules are tuned and reported for several values.
+FALSE_ONSET_COST_DAYS_GRID = (7, 14, 30, 60)
+FALSE_ONSET_COST_DAYS = 30  # lambda used for the primary rule and the bootstrap
+# Threshold multiplier per earlier rejected wet spell (threshold * decay**k).
+RULE_DECAYS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
+# Rule written to thr_{group} / the final model: "pss" (max PSS on pre-onset
+# inner-CV predictions, runs 1-2), "cost{lam}" (constant threshold minimizing the
+# season cost) or "cost{lam}_decay" (threshold and decay minimizing it).
+PRIMARY_RULE = "cost30"
 N_BOOTSTRAP = 1000
 RANDOM_SEED = 42

@@ -59,7 +59,8 @@ def _end_label(ax, x, y, text):
                 va="center", fontsize=9, color=INK2)
 
 
-def reliability_figure(pre: pd.DataFrame, groups):
+def reliability_figure(pre: pd.DataFrame, groups, title="Reliability: wet-spell days up to true onset",
+                       name="reliability"):
     fig, (ax, axh) = plt.subplots(2, 1, figsize=(6.4, 7.2), height_ratios=[3, 1], sharex=True)
     ax.plot([0, 1], [0, 1], color=AXIS, lw=1, zorder=1)
     tables = []
@@ -74,14 +75,14 @@ def reliability_figure(pre: pd.DataFrame, groups):
     ax.set_ylabel("Observed frequency of onset")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    ax.set_title("Reliability: wet-spell days up to true onset")
+    ax.set_title(title)
     ax.legend(loc="upper left")
     axh.set_ylabel("Cases per bin")
     axh.set_xlabel("Forecast probability that the day is onset")
     fig.tight_layout()
-    fig.savefig(_out("reliability.png"), dpi=150)
+    fig.savefig(_out(f"{name}.png"), dpi=150)
     plt.close(fig)
-    pd.concat(tables).to_csv(_out("reliability.csv"), index=False)
+    pd.concat(tables).to_csv(_out(f"{name}.csv"), index=False)
 
 
 def roc_figure(pre: pd.DataFrame, groups, metrics):
@@ -114,14 +115,36 @@ OUTCOME_COLORS = {  # adjacent pairlist (segmented bar) -> slots in fixed order
 }
 
 
+FULL = "climo+obs+aifs"
+RULE_LABEL = {"pss": "PSS threshold (runs 1-2 rule)"}
+
+
+def rule_label(rule: str) -> str:
+    if rule in RULE_LABEL:
+        return RULE_LABEL[rule]
+    lam = rule.removeprefix("cost").removesuffix("_decay")
+    return f"cost threshold, λ = {lam} d" + (" + decay" if rule.endswith("_decay") else "")
+
+
+def rule_rows(oof, groups, extra_rules=("pss", "cost60")):
+    """(label, group, rule) for the baseline, each group's primary rule, and
+    extra full-model rules (if present and different from the primary)."""
+    rows = [(LABEL[E.BASELINE], None, None)] + [(LABEL[g], g, None) for g in groups]
+    for r in extra_rules:
+        if f"thr_{FULL}__{r}" in oof and r != C.PRIMARY_RULE:
+            rows.append((f"Full model, {rule_label(r)}", FULL, r))
+    return rows
+
+
 def stopping_outcomes(oof, groups) -> pd.DataFrame:
     rows = []
-    for k in [E.BASELINE, *groups]:
-        sr = E.simulate_stopping_rule(oof, None if k == E.BASELINE else k)
+    S = E.Seasons(oof)
+    for label, g, r in rule_rows(oof, groups):
+        sr = E.simulate_stopping_rule(oof, g, r, seasons=S)
         dec = sr["declared"].notna()
         e = sr["error"]
         rows.append({
-            "rule": LABEL[k],
+            "rule": label,
             "False onset (early)": (dec & (sr["declared_ok"] == 0)).mean(),
             "Exact day": (e == 0).mean(),
             "Late": (e > 0).mean(),
@@ -133,7 +156,7 @@ def stopping_outcomes(oof, groups) -> pd.DataFrame:
 def stopping_figure(oof, groups):
     tab = stopping_outcomes(oof, groups)
     tab.to_csv(_out("stopping_rule_outcomes.csv"))
-    fig, ax = plt.subplots(figsize=(8.4, 3.4))
+    fig, ax = plt.subplots(figsize=(8.8, 0.55 * len(tab) + 1.4))
     ypos = np.arange(len(tab))[::-1]
     h = 0.42
     for yi, (rule, r) in zip(ypos, tab.iterrows()):
@@ -271,10 +294,66 @@ def after_onset_figure(oof, group="climo+obs+aifs"):
     ax.set_ylim(0, 1.02)
     ax.set_xlabel("Candidate day minus true onset (days; 0 = true onset)")
     ax.set_ylabel("Share / probability")
-    ax.set_title("Forecasts stay cautious just after the true onset")
+    ax.set_title("Forecasts around the true onset")
     ax.legend(loc="lower right")
     fig.tight_layout()
     fig.savefig(_out("forecast_vs_days_from_onset.png"), dpi=150)
+    plt.close(fig)
+
+
+REFERENCE_OOF = C.ROOT / "outputs" / "archive" / "run2_fixed1mm" / "oof_predictions.parquet"
+
+
+def tradeoff_figure(oof, groups, metrics):
+    """False-onset rate vs mean days late, swept over constant thresholds."""
+    curve = E.tradeoff_curve(oof, groups)
+    if REFERENCE_OOF.exists():
+        ref = E.tradeoff_curve(pd.read_parquet(REFERENCE_OOF), [FULL])
+        ref["group"] = "run2_full"
+        curve = pd.concat([curve, ref], ignore_index=True)
+    curve.to_csv(_out("tradeoff_curve.csv"), index=False)
+    base = metrics["stopping_rule"][E.BASELINE]
+    bx, by = base["false_onset_rate"], base["mean_days_late"]
+    fig, ax = plt.subplots(figsize=(7.6, 5.2))
+    xs = np.linspace(0, 0.26, 50)
+    for lam, ls in [(30, "--"), (60, ":")]:
+        ax.plot(xs, by + lam * (bx - xs), color=AXIS, lw=1, ls=ls, zorder=1)
+        ax.annotate(f"same cost as baseline, \u03bb = {lam} d", (0.003, by + lam * bx),
+                    xytext=(2, 3), textcoords="offset points", fontsize=8.5, color=MUTED)
+    if "run2_full" in set(curve["group"]):
+        r = curve[curve["group"] == "run2_full"]
+        ax.plot(r["false_onset_rate"], r["mean_days_late"], color=SERIES[FULL], lw=1.5, ls="--",
+                label="Full model, trained up to onset only (run 2)")
+    for g in groups:
+        r = curve[curve["group"] == g]
+        ax.plot(r["false_onset_rate"], r["mean_days_late"], color=SERIES[g], label=LABEL[g])
+    ax.plot([bx], [by], "o", ms=9, color=INK2, mec=SURFACE, mew=2, zorder=5, clip_on=False)
+    ax.annotate("Wet-spell baseline", (bx, by), xytext=(0, 12), textcoords="offset points",
+                ha="center", fontsize=9, color=INK2)
+    var = metrics.get("stopping_rule_variants", {})
+    offsets = {C.PRIMARY_RULE: (-10, -16, "right"), "pss": (10, 0, "left"), "cost60": (10, 2, "left")}
+    for r, mk in [(C.PRIMARY_RULE, "o"), ("pss", "s"), ("cost60", "D")]:
+        v = var.get(f"{FULL} | {r}")
+        if v is None:
+            continue
+        ax.plot([v["false_onset_rate"]], [v["mean_days_late"]], mk, ms=8, color=SERIES[FULL],
+                mec=INK, mew=1.2, zorder=6)
+        dx, dy, ha = offsets.get(r, (10, 0, "left"))
+        ax.annotate(rule_label(r) + (" (primary)" if r == C.PRIMARY_RULE else ""),
+                    (v["false_onset_rate"], v["mean_days_late"]), xytext=(dx, dy), ha=ha,
+                    va="center", textcoords="offset points", fontsize=8.5, color=INK)
+    ax.set_xlim(0, 0.25)
+    ax.set_ylim(-0.3, 16)
+    ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
+    ax.set_xlabel("False-onset rate (share of woreda-years)")
+    ax.set_ylabel("Mean days late (never declared = Aug 31)")
+    ax.set_title("Trade-off between false onsets and lateness")
+    ax.legend(loc="upper right", fontsize=9)
+    ax.text(0.01, 0.01, "Curves sweep a constant threshold (pooled leave-one-year-out predictions); "
+            "points below a grey line beat the baseline at that \u03bb.", transform=fig.transFigure,
+            fontsize=8, color=MUTED)
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    fig.savefig(_out("tradeoff.png"), dpi=150)
     plt.close(fig)
 
 
@@ -286,6 +365,9 @@ def make_all(oof: pd.DataFrame, groups=tuple(F.GROUPS)):
     pcodes = F.load_base()["pcodes"]
     pre = oof[oof["pre_onset"]]
     reliability_figure(pre, groups)
+    reliability_figure(oof, groups, "Reliability: all wet-spell days (training sample)",
+                       "reliability_all")
+    tradeoff_figure(oof, groups, metrics)
     roc_figure(pre, groups, metrics)
     stopping_figure(oof, groups)
     error_figure(oof)
