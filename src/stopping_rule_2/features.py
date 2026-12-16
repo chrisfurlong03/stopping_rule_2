@@ -4,11 +4,10 @@ Two stages:
 
 1. ``build_base`` (fold-independent): per-year CHIRPS "cubes" (year, t, pcode)
    of labels / wet spells / antecedent rainfall, AIFS ensemble diagnostics for
-   every candidate day at a grid of dry-day thresholds, and the long table of
+   every candidate day (dry day = < 1 mm, as for CHIRPS), and the long table of
    candidate rows (wet-spell days in the season for model years).
 2. ``fold_design`` (per CV fold): climatology-based features and anomalies
-   computed leaving out both the held-out test year and the row's own year,
-   plus selection of each woreda's AIFS dry-day threshold on training years.
+   computed leaving out both the held-out test year and the row's own year.
 
 Indexing: ``t`` is the candidate onset day as an offset from May 1. The
 extended range T_EXT = -CLIM_HALF_WINDOW .. SEASON_LEN-1+CLIM_HALF_WINDOW is
@@ -31,7 +30,9 @@ T_SEASON = np.arange(C.SEASON_LEN)
 ANOM_HALF_WINDOW = 5
 APR1_OFFSET = -30
 
-CLIMO = ["clim_logit_success", "clim_logit_dry7", "clim_log_rain21", "doy_minus_clim_onset"]
+# d_idx (candidate day as days since May 1) is a calendar term, not climatology;
+# it sits in the first group so every ablation knows the date.
+CLIMO = ["clim_logit_success", "clim_logit_dry7", "clim_log_rain21", "d_idx"]
 OBS = ["rain14_z", "rain30_z", "std_z", "dry14"]
 AIFS = [
     "ens_logit_dry7",
@@ -106,20 +107,20 @@ def chirps_cubes(df: pd.DataFrame, pcodes, years=C.CHIRPS_YEARS) -> dict:
     return cubes
 
 
-def aifs_cubes(pcodes, years=C.MODEL_YEARS, thresholds=C.AIFS_DRY_THRESHOLDS) -> dict:
+def aifs_cubes(pcodes, years=C.MODEL_YEARS, dry_mm=C.DRY_DAY_MM) -> dict:
     """AIFS ensemble diagnostics for every (year, t in season, pcode).
 
-    Threshold-dependent arrays have a trailing threshold axis. Also returns
-    per-year dry-day counts (pcode, thr) for threshold matching.
+    A forecast dry day is < dry_mm (1 mm, the same threshold as the onset
+    definition). Also returns per-year AIFS dry-day counts (pcode) over each
+    init's leads 0..20, used only as a diagnostic.
     """
-    thr = np.asarray(thresholds)
-    nY, nT, nP, nK = len(years), C.SEASON_LEN, len(pcodes), len(thr)
-    frac7 = np.zeros((nY, nT, nP, nK), "float32")
-    maxdry = np.zeros((nY, nT, nP, nK), "float32")
-    drydays = np.zeros((nY, nT, nP, nK), "float32")
+    nY, nT, nP = len(years), C.SEASON_LEN, len(pcodes)
+    frac7 = np.zeros((nY, nT, nP), "float32")
+    maxdry = np.zeros((nY, nT, nP), "float32")
+    drydays = np.zeros((nY, nT, nP), "float32")
     rain = {k: np.zeros((nY, nT, nP), "float32") for k in ["rain21", "wk1", "wk2", "wk3"]}
     age = np.zeros((nY, nT), "int16")
-    dry_count = np.zeros((nY, nP, nK))
+    dry_count = np.zeros((nY, nP))
     dry_total = np.zeros(nY)
     for iy, y in enumerate(years):
         a = A.load_year(y, pcodes)
@@ -128,8 +129,8 @@ def aifs_cubes(pcodes, years=C.MODEL_YEARS, thresholds=C.AIFS_DRY_THRESHOLDS) ->
             D = may1 + pd.Timedelta(days=t + C.DECISION_LAG)
             w, k = a.window(D)  # (member, 21, pcode)
             age[iy, t] = k
-            wt = np.moveaxis(w, 1, 0)[..., None] < thr  # (21, member, pcode, K)
-            mdr = O.max_dry_run(wt)  # (member, pcode, K)
+            wt = np.moveaxis(w, 1, 0) < dry_mm  # (21, member, pcode)
+            mdr = O.max_dry_run(wt)  # (member, pcode)
             frac7[iy, t] = (mdr >= C.DRY_SPELL_DAYS).mean(axis=0)
             maxdry[iy, t] = mdr.mean(axis=0)
             drydays[iy, t] = wt.sum(axis=0).mean(axis=0)
@@ -138,19 +139,21 @@ def aifs_cubes(pcodes, years=C.MODEL_YEARS, thresholds=C.AIFS_DRY_THRESHOLDS) ->
             rain["wk1"][iy, t] = em[0:7].sum(axis=0)
             rain["wk2"][iy, t] = em[7:14].sum(axis=0)
             rain["wk3"][iy, t] = em[14:21].sum(axis=0)
-        # dry-day frequency over each init's leads 0..20 (all members)
         v = a.values[:, :, : C.CHECK_DAYS, :]  # (init, member, lead, pcode)
-        dry_count[iy] = (v[..., None] < thr).sum(axis=(0, 1, 2))
+        dry_count[iy] = (v < dry_mm).sum(axis=(0, 1, 2))
         dry_total[iy] = v.shape[0] * v.shape[1] * v.shape[2]
     return {
         "frac7": frac7, "maxdry": maxdry, "drydays": drydays, "age": age,
         "dry_count": dry_count, "dry_total": dry_total,
-        "thresholds": thr, "years": np.asarray(years), **rain,
+        "years": np.asarray(years), **rain,
     }
 
 
 def obs_dry_freq(df: pd.DataFrame, pcodes, years=C.MODEL_YEARS) -> tuple[np.ndarray, np.ndarray]:
-    """CHIRPS (<1 mm) dry-day counts on the AIFS verification days: (year, pcode)."""
+    """CHIRPS (<1 mm) dry-day counts on the AIFS verification days: (year, pcode).
+
+    Diagnostic only (compared with AIFS dry-day frequency in the report).
+    """
     obs = df[list(pcodes)].to_numpy(dtype=float)
     cnt = np.zeros((len(years), len(pcodes)))
     tot = np.zeros(len(years))
@@ -218,9 +221,6 @@ class Climatology:
             s2 = _box(x * x, h2)[:, trim : trim + C.SEASON_LEN]
             self.anom[k] = (s1, s2)
         self.n_anom = 2 * h2 + 1
-        on = ch["onset"].astype(float)
-        on[on < 0] = C.SEASON_LEN  # no onset in window -> treat as end of season
-        self.onset = on  # (year, p)
 
     def for_excluding(self, exclude: list[int]) -> dict:
         """Climatology fields (t, p) using all CHIRPS years except `exclude`."""
@@ -231,7 +231,6 @@ class Climatology:
             "p_success": (self.n_succ[keep].sum(0) + 0.5) / (n_wet + 1.0),
             "p_dry7": self.s_dry7[keep].sum(0) / (nyr * self.n_days),
             "rain21": self.s_rain21[keep].sum(0) / (nyr * self.n_days),
-            "onset": np.median(self.onset[keep], axis=0),
         }
         n = nyr * self.n_anom
         for k, (s1, s2) in self.anom.items():
@@ -241,20 +240,14 @@ class Climatology:
         return out
 
 
-def choose_aifs_thresholds(ac: dict, obs_cnt, obs_tot, train_mask) -> np.ndarray:
-    """Per-pcode index into thresholds matching CHIRPS dry-day frequency."""
-    f_obs = obs_cnt[train_mask].sum(0) / obs_tot[train_mask].sum()  # (p,)
-    f_fc = ac["dry_count"][train_mask].sum(0) / ac["dry_total"][train_mask].sum()  # (p, K)
-    return np.argmin(np.abs(f_fc - f_obs[:, None]), axis=1)
-
-
-def fold_design(rows, clim: Climatology, ac: dict, obs_cnt, obs_tot, test_year: int) -> pd.DataFrame:
+def fold_design(rows, clim: Climatology, ac: dict, test_year: int) -> pd.DataFrame:
     """Full feature matrix for all rows, for the CV fold holding out test_year."""
     ch = clim.ch
     t, ip = rows["t"].to_numpy(), rows["ip"].to_numpy()
     iyc = rows["iy_chirps"].to_numpy()
     year = rows["year"].to_numpy()
-    cols = CLIMO + ["rain14_z", "rain30_z", "std_z", "clim_p_success"]
+    cols = ["clim_logit_success", "clim_logit_dry7", "clim_log_rain21",
+            "rain14_z", "rain30_z", "std_z", "clim_p_success"]
     F = {c: np.full(len(rows), np.nan) for c in cols}
     for y in np.unique(year):
         m = year == y
@@ -263,28 +256,25 @@ def fold_design(rows, clim: Climatology, ac: dict, obs_cnt, obs_tot, test_year: 
         F["clim_logit_success"][m] = _logit(cl["p_success"][tt, pp])
         F["clim_logit_dry7"][m] = _logit(cl["p_dry7"][tt, pp])
         F["clim_log_rain21"][m] = np.log1p(cl["rain21"][tt, pp])
-        F["doy_minus_clim_onset"][m] = tt - cl["onset"][pp]
         for k, name in [("rain14", "rain14_z"), ("rain30", "rain30_z"), ("std", "std_z")]:
             x = ch[k][yy, tt + H, pp]
             F[name][m] = (x - cl[f"{k}_mean"][tt, pp]) / cl[f"{k}_sd"][tt, pp]
         F["clim_p_success"][m] = cl["p_success"][tt, pp]
     X = pd.DataFrame(F, index=rows.index)
+    X["d_idx"] = t.astype(float)
     X["dry14"] = ch["dry14"][iyc, t + H, ip]
 
-    train_mask = ac["years"] != test_year
-    kthr = choose_aifs_thresholds(ac, obs_cnt, obs_tot, train_mask)[ip]
     iym = rows["iy_model"].to_numpy()
     n_mem = 25
-    f7 = ac["frac7"][iym, t, ip, kthr]
+    f7 = ac["frac7"][iym, t, ip]
     X["ens_logit_dry7"] = _logit((f7 * n_mem + 0.5) / (n_mem + 1))
-    X["ens_mean_maxdry"] = ac["maxdry"][iym, t, ip, kthr]
-    X["ens_mean_drydays"] = ac["drydays"][iym, t, ip, kthr]
+    X["ens_mean_maxdry"] = ac["maxdry"][iym, t, ip]
+    X["ens_mean_drydays"] = ac["drydays"][iym, t, ip]
     X["ens_frac_dry7"] = f7
     X["ens_log_rain21"] = np.log1p(ac["rain21"][iym, t, ip])
     for w in ["wk1", "wk2", "wk3"]:
         X[f"ens_log_{w}"] = np.log1p(ac[w][iym, t, ip])
     X["fcst_age"] = ac["age"][iym, t]
-    X["aifs_thr"] = ac["thresholds"][kthr]
     return X
 
 

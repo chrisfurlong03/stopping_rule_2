@@ -44,10 +44,6 @@ DECISION_LAG = WET_SPELL_DAYS
 # Verified against CHIRPS by `stopping-rule-2 check-leads`.
 AIFS_LEAD_OFFSET = 0
 
-# Candidate AIFS dry-day thresholds (mm); per-woreda threshold is chosen per CV
-# fold so AIFS dry-day frequency matches CHIRPS (<1 mm) on training years.
-AIFS_DRY_THRESHOLDS = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
-
 # --- Climatology ------------------------------------------------------------
 CLIM_HALF_WINDOW = 15  # +/- days for smoothing climatology along the season
 

@@ -44,7 +44,7 @@ The AIFS file was aggregated with a different boundary version than the shapefil
   | Climatology | `clim_logit_success`: P(criteria met \| wet spell) | CHIRPS ±15-day DOY window |
   | | `clim_logit_dry7`: P(7-day dry spell in 21 days) | |
   | | `clim_log_rain21`: mean 21-day rainfall | |
-  | | `doy_minus_clim_onset`: days from the median onset date | |
+  | | `d_idx`: candidate day as days since May 1 (a calendar term, kept in this group) | |
   | Realtime observations | `rain14_z`, `rain30_z`: rainfall anomalies over t−14..t−1 and t−30..t−1 | CHIRPS before the wet spell |
   | | `std_z`: season-to-date (from Apr 1) anomaly | |
   | | `dry14`: dry-day count in t−14..t−1 | |
@@ -53,8 +53,8 @@ The AIFS file was aggregated with a different boundary version than the shapefil
   | | ensemble-mean 21-day and week-1/2/3 rainfall | |
   | | `fcst_age` | |
 
-  The AIFS dry-day threshold is set per woreda so that AIFS dry-day frequency matches CHIRPS (< 1 mm) on the training years.
-- **No leakage:** climatology for a row from year y excludes both y and the held-out test year. AIFS thresholds are fitted on training years only.
+  Forecast dry days use the same 1 mm threshold as the onset definition, with no bias correction.
+- **No leakage:** climatology for a row from year y excludes both y and the held-out test year.
 - **Model:** StandardScaler → L2 logistic regression, pooled across woredas.
   - It is wrapped in `CalibratedClassifierCV` with sigmoid or isotonic calibration, whichever gives the lower Brier score on year-grouped inner CV.
   - It is evaluated with **leave-one-year-out** CV over 2000–2024.

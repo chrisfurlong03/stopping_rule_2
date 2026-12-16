@@ -69,7 +69,7 @@ def coefficients(model, cols) -> pd.Series:
 
 def run_fold(base, clim, test_year, groups=F.GROUPS):
     rows = base["rows"]
-    X = F.fold_design(rows, clim, base["ac"], base["obs_cnt"], base["obs_tot"], test_year)
+    X = F.fold_design(rows, clim, base["ac"], test_year)
     train = (rows["year"] != test_year).to_numpy() & rows["pre_onset"].to_numpy()
     test = (rows["year"] == test_year).to_numpy()
     y = rows["y"].to_numpy()
@@ -105,7 +105,7 @@ def fit_final(base, group="climo+obs+aifs"):
     """Operational model trained on all model years (climatology from all years)."""
     clim = F.Climatology(base["ch"])
     rows = base["rows"]
-    X = F.fold_design(rows, clim, base["ac"], base["obs_cnt"], base["obs_tot"], test_year=-1)
+    X = F.fold_design(rows, clim, base["ac"], test_year=-1)
     cols = F.GROUPS[group]
     tr = rows["pre_onset"].to_numpy()
     model, method, thr = fit_fold_group(

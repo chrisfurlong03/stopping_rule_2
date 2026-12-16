@@ -96,19 +96,15 @@ def gather():
         final = pickle.load(f)
     base = F.load_base()
     ac, rows = base["ac"], base["rows"]
-    kthr = F.choose_aifs_thresholds(ac, base["obs_cnt"], base["obs_tot"],
-                                    np.ones(len(ac["years"]), bool))
-    aifs_thr = pd.Series(ac["thresholds"][kthr])
-    k1 = int(np.argmin(np.abs(ac["thresholds"] - C.DRY_DAY_MM)))
     n_p = len(base["pcodes"])
-    drizzle = {"aifs": ac["dry_count"][..., k1].sum() / (ac["dry_total"].sum() * n_p),
+    drizzle = {"aifs": ac["dry_count"].sum() / (ac["dry_total"].sum() * n_p),
                "chirps": base["obs_cnt"].sum() / (base["obs_tot"].sum() * n_p)}
     bss_w = pd.read_csv(FIG / "bss_by_woreda.csv")
     after = pd.read_csv(FIG / "forecast_vs_days_from_onset.csv", index_col=0)
     outcomes = pd.read_csv(FIG / "stopping_rule_outcomes.csv", index_col=0)
     coefs = pd.read_csv(OUT / "coefficients_climo_obs_aifs.csv", index_col=0)
     return dict(m=m, info=info, oof=oof, final=final, base=base, rows=rows,
-                aifs_thr=aifs_thr, bss_w=bss_w, after=after, outcomes=outcomes,
+                bss_w=bss_w, after=after, outcomes=outcomes,
                 coefs=coefs, lead=lead_check(), drizzle=drizzle)
 
 
@@ -137,7 +133,6 @@ def build(d) -> str:
     lead = d["lead"]
     lead_best = (lead.idxmax(axis=1) == "0").all()
     final = d["final"]
-    aifs_thr = d["aifs_thr"]
 
     def ci_txt(key):
         c = ci.get(key)
@@ -225,7 +220,7 @@ def build(d) -> str:
         ("Climatology", "clim_logit_success", "P(criteria met | wet spell) for this woreda and date (±15 d), logit"),
         ("Climatology", "clim_logit_dry7", "P(7-day dry spell in the 21-day window), logit"),
         ("Climatology", "clim_log_rain21", "Mean 21-day rainfall after the wet spell, log"),
-        ("Climatology", "doy_minus_clim_onset", "Days from the woreda's median true-onset date"),
+        ("Climatology", "d_idx", "Candidate day as days since May 1 (a calendar term, kept in this group)"),
         ("Realtime obs", "rain14_z, rain30_z", "Rainfall anomaly over t−14..t−1 and t−30..t−1 (before the wet spell)"),
         ("Realtime obs", "std_z", "Season-to-date rainfall anomaly (Apr 1 to t−1)"),
         ("Realtime obs", "dry14", "Dry days (< 1 mm) in t−14..t−1"),
@@ -340,8 +335,7 @@ grid cell inside the woreda. On a check of large woredas, this agrees with a cel
 {t_lead}
 <p><b>AIFS drizzle.</b> Pooled over all woredas, years and leads 0–20, {pct(d['drizzle']['aifs'])} of AIFS member-days fall below 1 mm,
 against {pct(d['drizzle']['chirps'])} of CHIRPS days.
-For each woreda, the AIFS dry-day threshold is set so that AIFS dry-day frequency matches CHIRPS on the training years.
-Across woredas the chosen threshold has median {aifs_thr.median():.1f} mm, ranging from {aifs_thr.min():.1f} to {aifs_thr.max():.1f} mm.</p>
+Forecast dry days use the same 1 mm threshold as the onset definition, with no bias correction.</p>
 </section>
 
 <section>
@@ -367,7 +361,7 @@ Across woredas the chosen threshold has median {aifs_thr.median():.1f} mm, rangi
   <li><b>Calibration:</b> <code>CalibratedClassifierCV</code>, sigmoid or isotonic, whichever gives the lower Brier score in year-grouped inner CV
   ({meth_txt} of the 25 folds).</li>
   <li><b>Validation:</b> leave-one-year-out cross-validation over 2000–2024.</li>
-  <li><b>No leakage:</b> climatology for a row from year <i>y</i> leaves out both <i>y</i> and the test year. The AIFS dry-day thresholds are fitted on training years only.</li>
+  <li><b>No leakage:</b> climatology for a row from year <i>y</i> leaves out both <i>y</i> and the test year. </li>
   <li><b>Declaration threshold:</b> the one that maximizes PSS on inner-CV predictions for the training years.
   For the full model it had median {thr_by.loc[G_FULL, 'median']:.2f} across folds (range {thr_by.loc[G_FULL, 'min']:.2f}–{thr_by.loc[G_FULL, 'max']:.2f}).</li>
   <li><b>Operational model:</b> fitted on all years, with {final['calibration']} calibration and threshold {final['threshold']:.2f}.</li>

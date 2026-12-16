@@ -42,17 +42,3 @@ def test_climatology_excludes_years_exactly():
         x = ch["rain14"][keep, s2]
         np.testing.assert_allclose(cl["rain14_mean"][t], x.mean(axis=(0, 1)))
         np.testing.assert_allclose(cl["rain14_sd"][t], x.std(axis=(0, 1)), rtol=1e-6)
-    on = ch["onset"][keep].astype(float)
-    on[on < 0] = C.SEASON_LEN
-    np.testing.assert_allclose(cl["onset"], np.median(on, axis=0))
-
-
-def test_threshold_matching_picks_closest_frequency():
-    ac = {
-        "dry_count": np.array([[[10, 30, 50]], [[10, 30, 50]]], float),  # (year, p, K)
-        "dry_total": np.array([100.0, 100.0]),
-    }
-    obs_cnt = np.array([[32.0], [28.0]])
-    obs_tot = np.array([100.0, 100.0])
-    k = F.choose_aifs_thresholds(ac, obs_cnt, obs_tot, np.array([True, True]))
-    assert k.tolist() == [1]

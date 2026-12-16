@@ -16,3 +16,6 @@ dsi_info.txt
 data/
 # pipeline outputs
 outputs/
+
+#misc files for claude context
+misc/
