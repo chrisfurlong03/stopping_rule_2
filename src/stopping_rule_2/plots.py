@@ -456,6 +456,76 @@ def coefficient_figure(group=FULL, checkpoints=(0, 10)):
     _save(fig, "coefficients.png")
 
 
+BASE_COLORS = {"static": "#8a8a8a", "EE_c": "#f2a600"}  # categorical slot 4 (yellow) for EE
+BASE_LABEL = {"static": "Static climatology", "EE_c": "Evolving-expectations climatology (EE)"}
+
+
+def _grouped_bars(ax, tab, value, order, subsets, labels=None, ci=None, fmt="{:.2f}"):
+    w = 0.8 / len(order)
+    x = np.arange(len(subsets))
+    for i, k in enumerate(order):
+        r = tab[tab["forecast"] == k].set_index("subset").loc[subsets]
+        v = r[value].to_numpy()
+        xs = x + (i - (len(order) - 1) / 2) * w
+        ax.bar(xs, v, w * 0.9, color=BASE_COLORS.get(k, SERIES.get(k)), edgecolor=SURFACE, lw=1,
+               label=BASE_LABEL.get(k, LABEL.get(k, k)))
+        if ci:
+            ax.errorbar(xs, v, yerr=[v - r[f"{ci}_lo"].to_numpy(), r[f"{ci}_hi"].to_numpy() - v], fmt="none",
+                        ecolor=INK2, elinewidth=1, capsize=2)
+        if labels is None or k in labels:
+            for xx, vv in zip(xs, v):
+                ax.annotate(fmt.format(vv), (xx, max(vv, 0)), xytext=(0, 2), textcoords="offset points",
+                            ha="center", va="bottom", fontsize=7.5, color=INK2)
+    ax.set_xticks(x, [s.replace("c=", "c = ").replace("all", "all rows") for s in subsets])
+    ax.axhline(0, color=AXIS, lw=1)
+    ax.grid(axis="x", visible=False)
+
+
+def baseline_figure(metrics, groups):
+    """BS, BSS vs static climatology and BSS vs the EE climatology (Aitken et al. 2026)."""
+    tab = pd.DataFrame(metrics["baseline_skill"])
+    tab.to_csv(_out("baseline_skill.csv"), index=False)
+    subsets = [f"c={k}" for k in C.REPORT_CHECKPOINTS] + ["all"]
+    groups = list(groups)
+    fig, axes = plt.subplots(3, 1, figsize=(9.5, 11))
+    _grouped_bars(axes[0], tab, "BS", ["static", "EE_c"] + groups, subsets, labels={"static", "EE_c", FULL},
+                  fmt="{:.3f}")
+    axes[0].set_ylim(0, tab["BS"].max() * 1.3)
+    axes[0].set_ylabel("Brier score")
+    axes[0].set_title("A  Brier score (lower is better)", loc="left")
+    axes[0].legend(ncol=2, fontsize=8.5, loc="upper left")
+    _grouped_bars(axes[1], tab, "BSS_vs_static", ["EE_c"] + groups, subsets)
+    axes[1].set_ylabel("BSS vs static climatology")
+    axes[1].set_title("B  Skill against static climatology", loc="left")
+    _grouped_bars(axes[2], tab, "BSS_vs_EE_c", groups, subsets, ci="BSS_vs_EE_c")
+    axes[2].set_ylabel("BSS vs EE")
+    axes[2].set_title("C  Skill against the EE climatology (year-block bootstrap 95% CI)", loc="left")
+    axes[2].set_xlabel("Rows scored (checkpoint c = clean watch days banked before the ask)")
+    fig.tight_layout()
+    _save(fig, "baseline_skill.png")
+
+
+def baseline_by_year_figure(oof, groups):
+    tab = E.baseline_skill_by_year(oof, groups)
+    tab.to_csv(_out("baseline_by_year.csv"), index=False)
+    fig, axes = plt.subplots(2, 1, figsize=(9.5, 7), sharex=True)
+    for k in ["EE_c"] + list(groups):
+        d = tab[tab["forecast"] == k]
+        col = BASE_COLORS.get(k, SERIES.get(k))
+        axes[0].plot(d["year"], d["BSS_vs_static"], "-o", color=col, ms=4, label=BASE_LABEL.get(k, LABEL.get(k)))
+        if k != "EE_c":
+            axes[1].plot(d["year"], d["BSS_vs_EE_c"], "-o", color=col, ms=4, label=LABEL.get(k))
+    axes[0].axhline(0, color=BASE_COLORS["static"], lw=1.5)
+    axes[1].axhline(0, color=BASE_COLORS["EE_c"], lw=1.5)
+    axes[0].set_ylabel("BSS vs static")
+    axes[1].set_ylabel("BSS vs EE")
+    axes[0].set_title("A  Skill against static climatology by year, c = 0", loc="left")
+    axes[1].set_title("B  Skill against the EE climatology by year, c = 0", loc="left")
+    axes[0].legend(ncol=2, fontsize=8.5)
+    fig.tight_layout()
+    _save(fig, "baseline_by_year.png")
+
+
 def make_all(oof: pd.DataFrame, groups=tuple(F.GROUPS)):
     import json
 
@@ -469,6 +539,8 @@ def make_all(oof: pd.DataFrame, groups=tuple(F.GROUPS)):
                        title=f"Reliability at the last checkpoints, c = {TAIL_CHECKPOINTS[0]}–{TAIL_CHECKPOINTS[-1]} "
                              "(5 bins, those with at least 20 rows)")
     roc_figure(oof, groups, metrics)
+    baseline_figure(metrics, groups)
+    baseline_by_year_figure(oof, groups)
     p_by_checkpoint_figure(oof)
     stopping_figure(so)
     tradeoff_figure(curve, metrics)

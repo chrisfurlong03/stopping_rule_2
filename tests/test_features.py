@@ -28,20 +28,36 @@ def synthetic_cubes(n_years=6, n_p=3, seed=0):
     return ch
 
 
+def synthetic_clim_rows(ch, n=400, seed=0):
+    """Decision rows of every year (the EE climatology input), drawn at random."""
+    rng = np.random.default_rng(seed)
+    n_years, n_p = ch["onset"].shape
+    return pd.DataFrame({"iy_chirps": rng.integers(0, n_years, n), "t": rng.integers(0, C.SEASON_LEN, n),
+                         "ip": rng.integers(0, n_p, n), "c": rng.integers(0, C.MAX_CHECKPOINT + 1, n),
+                         "y": rng.integers(0, 2, n)})
+
+
 def test_climatology_excludes_years_exactly():
     ch = synthetic_cubes()
-    clim = F.Climatology(ch)
+    rows = synthetic_clim_rows(ch)
+    clim = F.Climatology(ch, rows)
     excl = [2001, 2004]
     cl = clim.for_excluding(excl)
     keep = ~np.isin(ch["years"], excl)
     H = F.H
+    kept_rows = rows[keep[rows["iy_chirps"]]]
     for t in [0, 17, C.SEASON_LEN - 1]:
         sl = slice(t, t + 2 * H + 1)  # ext indices t-H..t+H
+        near = kept_rows[(kept_rows["t"] - t).abs() <= H]
         wet, lab, fail = ch["wet"][keep, sl], ch["label"][keep, sl], ch["fail_c"][keep, sl]
         n_succ = lab.sum(axis=(0, 1))
         for c in [0, 6, 7, 12, C.MAX_CHECKPOINT]:
             n_alive = (wet * (fail > c)).sum(axis=(0, 1))
             np.testing.assert_allclose(cl["p_success_c"][c, t], (n_succ + 0.5) / (n_alive + 1.0))
+            r = near[near["c"] == c]
+            for p in range(ch["onset"].shape[1]):
+                rp = r[r["ip"] == p]
+                np.testing.assert_allclose(cl["p_ee_c"][c, t, p], (rp["y"].sum() + 0.5) / (len(rp) + 1.0))
         np.testing.assert_allclose(cl["p_dry7"][t], ch["dry7"][keep, sl].mean(axis=(0, 1)))
         h2 = F.ANOM_HALF_WINDOW
         s2 = slice(t + H - h2, t + H + h2 + 1)
@@ -53,15 +69,29 @@ def test_climatology_excludes_years_exactly():
 def test_success_climatology_rises_with_checkpoint():
     """Surviving more clean watch days can only raise P(success | alive)."""
     ch = synthetic_cubes(seed=3)
-    p = F.Climatology(ch).for_excluding([2002])["p_success_c"]
+    p = F.Climatology(ch, synthetic_clim_rows(ch)).for_excluding([2002])["p_success_c"]
     assert (np.diff(p, axis=0) >= -1e-12).all()
     np.testing.assert_allclose(p[0], p[C.DRY_SPELL_DAYS - 1])  # nothing can fail before c = 7
+
+
+def test_static_climatology_counts_onsets_over_new_spells():
+    ch = synthetic_cubes(seed=2)
+    cl = F.Climatology(ch, synthetic_clim_rows(ch)).for_excluding([2003])
+    keep = ch["years"] != 2003
+    wet = ch["wet"][keep][:, F.H : F.H + C.SEASON_LEN] == 1
+    start = wet & ~np.concatenate([np.zeros_like(wet[:, :1]), wet[:, :-1]], axis=1)
+    on = ch["onset"][keep]
+    for t in [0, 40, C.SEASON_LEN - 1]:
+        lo, hi = max(t - F.H, 0), min(t + F.H, C.SEASON_LEN - 1)
+        n_on = ((on >= lo) & (on <= hi)).sum(0)
+        n_st = start[:, lo : hi + 1].sum((0, 1))
+        np.testing.assert_allclose(cl["p_static"][t], (n_on + 0.5) / (n_st + 1.0))
 
 
 def test_fold_design_leaves_out_test_and_own_year():
     """Each row's climatology excludes both the held-out test year and the row's own year."""
     ch = synthetic_cubes(seed=5)
-    clim = F.Climatology(ch)
+    clim = F.Climatology(ch, synthetic_clim_rows(ch, seed=5))
     rng = np.random.default_rng(1)
     n = 80
     years = rng.choice(ch["years"], n)

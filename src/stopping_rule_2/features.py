@@ -351,26 +351,71 @@ def _box(x, h, axis=1):
     return hi - lo
 
 
+def _season_box(x, axis=-2):
+    """Moving sum over +/-H days of a season-only array (t axis = ``axis``), zero outside the season."""
+    x = np.asarray(x, dtype="float32")
+    shp = list(x.shape)
+    shp[axis] = H
+    pad = np.zeros(shp, "float32")
+    return _box(np.concatenate([pad, x, pad], axis=axis), H, axis=axis % x.ndim)
+
+
+def climatology_rows(ch: dict) -> pd.DataFrame:
+    """Decision rows of every CHIRPS year (no AIFS needed), for the EE climatology."""
+    return decision_rows(ch, years=list(np.asarray(ch["years"])))
+
+
 class Climatology:
     """Leave-years-out climatologies via sums of per-year contributions.
 
-    p_success_c[c, t, p] is the climatological chance that a wet spell starting
-    near day t meets the onset criteria given that it is still alive at
-    checkpoint c (no dry spell in its first c watch days). It uses every wet
-    spell of the kept CHIRPS years, smoothed over +/-H days, with an additive
-    (+0.5, +1) prior.
+    Model inputs (static climatology):
+
+    * p_success_c[c, t, p]: the climatological chance that a wet spell starting
+      near day t meets the onset criteria given that it is still alive at
+      checkpoint c (no dry spell in its first c watch days). It uses every wet
+      spell of the kept CHIRPS years, smoothed over +/-H days, with an additive
+      (+0.5, +1) prior.
+    * p_dry7, rain21 and the anomaly statistics: unconditional means over the
+      days near t.
+
+    Verification baselines only (Aitken et al. 2026, arXiv:2603.07893; not
+    model inputs, because as inputs they did slightly worse, see README):
+
+    * p_ee_c[c, t, p]: evolving-expectations (EE) climatology, the onset share
+      of the kept years' decision rows at checkpoint c near day t
+      (``climatology_rows``). A row is asked only once every earlier spell has
+      visibly failed, so it knows that onset has not happened before t.
+    * p_static[t, p]: static climatology, onsets as a share of all new wet
+      spells near t (first day of a run of wet-spell days), including those
+      after that year's onset.
     """
 
-    def __init__(self, ch: dict):
+    def __init__(self, ch: dict, clim_rows: pd.DataFrame | None = None):
         self.ch = ch
         self.years = np.asarray(ch["years"])
-        wet, lab, fail = ch["wet"], ch["label"], ch["fail_c"]
-        # per-year smoothed sums over +/-H, restricted to season t (year, t, p)
-        self.n_succ = _box(lab * wet, H)
-        self.n_alive = np.stack(
-            [_box(wet * (fail > c), H) for c in range(N_CHECK)]
-        ).astype("float32")  # (c, year, t, p)
+        if clim_rows is None:
+            clim_rows = climatology_rows(ch)
+        nY, nP = ch["onset"].shape
+        s = slice(H, H + C.SEASON_LEN)
+        # EE baseline: rows of every year, counted by (c, year, t, p)
+        n_row = np.zeros((N_CHECK, nY, C.SEASON_LEN, nP), "float32")
+        n_row_on = np.zeros_like(n_row)
+        idx = tuple(clim_rows[k].to_numpy() for k in ("c", "iy_chirps", "t", "ip"))
+        np.add.at(n_row, idx, 1.0)
+        np.add.at(n_row_on, idx, clim_rows["y"].to_numpy().astype("float32"))
+        self.n_row = _season_box(n_row)  # (c, year, t, p)
+        self.n_row_on = _season_box(n_row_on)
+        # static inputs: every wet spell, and every day
+        wet_e, lab, fail = ch["wet"], ch["label"], ch["fail_c"]
+        self.n_succ = _box(lab * wet_e, H)
+        self.n_alive = np.stack([_box(wet_e * (fail > c), H) for c in range(N_CHECK)]).astype("float32")
         self.s_dry7 = _box(ch["dry7"], H)
+        # static baseline: onsets / new wet spells, season only
+        wet = ch["wet"][:, s] == 1
+        start = wet & ~np.concatenate([np.zeros_like(wet[:, :1]), wet[:, :-1]], axis=1)
+        is_onset = np.arange(C.SEASON_LEN)[None, :, None] == np.where(ch["onset"] >= 0, ch["onset"], -999)[:, None, :]
+        self.n_start = _season_box(start)
+        self.n_onset = _season_box(is_onset)
         self.s_rain21 = _box(ch["rain21"], H)
         self.n_days = 2 * H + 1
         # anomaly stats on a narrower window
@@ -383,17 +428,24 @@ class Climatology:
             s2 = _box(x * x, h2)[:, trim : trim + C.SEASON_LEN]
             self.anom[k] = (s1, s2)
         self.n_anom = 2 * h2 + 1
-        self.tot_alive = self.n_alive.sum(axis=1, dtype="float64")
+        self.tot = {k: getattr(self, k).sum(axis=-3, dtype="float64")
+                    for k in ("n_row", "n_row_on", "n_succ", "n_alive", "n_start", "n_onset")}
+
+    def _kept(self, name, drop):
+        """Sum of a per-year count over the kept years (total minus the dropped years)."""
+        a = getattr(self, name)
+        return self.tot[name] - a[..., drop, :, :].sum(axis=-3, dtype="float64")
 
     def for_excluding(self, exclude: list[int]) -> dict:
         """Climatology fields ((c,) t, p) using all CHIRPS years except `exclude`."""
         keep = ~np.isin(self.years, exclude)
         drop = np.flatnonzero(~keep)
         nyr = keep.sum()
-        n_alive = self.tot_alive - self.n_alive[:, drop].sum(axis=1, dtype="float64")
         out = {
-            "p_success_c": (self.n_succ[keep].sum(0) + 0.5) / (n_alive + 1.0),
+            "p_success_c": (self._kept("n_succ", drop) + 0.5) / (self._kept("n_alive", drop) + 1.0),
+            "p_ee_c": (self._kept("n_row_on", drop) + 0.5) / (self._kept("n_row", drop) + 1.0),
             "p_dry7": self.s_dry7[keep].sum(0) / (nyr * self.n_days),
+            "p_static": (self._kept("n_onset", drop) + 0.5) / (self._kept("n_start", drop) + 1.0),
             "rain21": self.s_rain21[keep].sum(0) / (nyr * self.n_days),
         }
         n = nyr * self.n_anom
@@ -410,7 +462,7 @@ def fold_design(rows, clim: Climatology, test_year: int) -> pd.DataFrame:
     t, ip, c = rows["t"].to_numpy(), rows["ip"].to_numpy(), rows["c"].to_numpy()
     iyc = rows["iy_chirps"].to_numpy()
     year = rows["year"].to_numpy()
-    cols = ["clim_p_success_c", "clim_logit_dry7", "clim_log_rain21",
+    cols = ["clim_p_success_c", "clim_p_ee", "clim_p_ee_c", "clim_p_static", "clim_logit_dry7", "clim_log_rain21",
             "rain14_z", "rain30_z", "std_z"]
     F = {k: np.full(len(rows), np.nan) for k in cols}
     for y in np.unique(year):
@@ -418,6 +470,9 @@ def fold_design(rows, clim: Climatology, test_year: int) -> pd.DataFrame:
         cl = clim.for_excluding([test_year, y])
         tt, pp, cc, yy = t[m], ip[m], c[m], iyc[m]
         F["clim_p_success_c"][m] = cl["p_success_c"][cc, tt, pp]
+        F["clim_p_ee"][m] = cl["p_ee_c"][0, tt, pp]  # verification baselines only, not features
+        F["clim_p_ee_c"][m] = cl["p_ee_c"][cc, tt, pp]
+        F["clim_p_static"][m] = cl["p_static"][tt, pp]
         F["clim_logit_dry7"][m] = _logit(cl["p_dry7"][tt, pp])
         F["clim_log_rain21"][m] = np.log1p(cl["rain21"][tt, pp])
         for k, name in [("rain14", "rain14_z"), ("rain30", "rain30_z"), ("std", "std_z")]:

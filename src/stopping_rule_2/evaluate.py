@@ -81,6 +81,54 @@ def prob_by_checkpoint(oof: pd.DataFrame, groups, checkpoints=C.REPORT_CHECKPOIN
     return out
 
 
+# Climatological baselines in the OOF file (Aitken et al. 2026): static climatology, the
+# evolving-expectations (EE) climatology at c = 0, and EE at the row's checkpoint.
+BASELINES = {"static": "clim_p_static", "EE": "clim_p_ee", "EE_c": "clim_p_ee_c"}
+
+
+def baseline_skill(oof: pd.DataFrame, groups, checkpoints=C.REPORT_CHECKPOINTS,
+                   n=C.N_BOOTSTRAP, seed=C.RANDOM_SEED) -> list[dict]:
+    """Brier score of the baselines and models, and BSS against static climatology and
+    against EE at the row's checkpoint (EE_c), with year-block bootstrap 95% CIs."""
+    rng = np.random.default_rng(seed)
+    years = np.unique(oof["year"])
+    ny = len(years)
+    W = np.stack([np.bincount(rng.integers(0, ny, ny), minlength=ny) for _ in range(n)]).astype(float)
+    cols = {**BASELINES, **{g: f"p_{g}" for g in groups}}
+    subsets = [(f"c={k}", oof["c"] == k) for k in checkpoints] + [("all", np.ones(len(oof), bool))]
+    recs = []
+    for name, m in subsets:
+        d = oof[m]
+        yi = np.searchsorted(years, d["year"].to_numpy())
+        y = d["y"].to_numpy()
+        cnt = np.bincount(yi, minlength=ny)
+        sse = {k: np.bincount(yi, weights=(d[v].to_numpy() - y) ** 2, minlength=ny) for k, v in cols.items()}
+        boot = {k: (W @ v) / (W @ cnt) for k, v in sse.items()}
+        for k, v in cols.items():
+            r = {"subset": name, "forecast": k, "n": len(d), "base_rate": float(y.mean()),
+                 "mean_p": float(d[v].mean()), "BS": float(sse[k].sum() / cnt.sum())}
+            for ref in ("static", "EE_c"):
+                b = 1 - boot[k] / boot[ref]
+                r[f"BSS_vs_{ref}"] = 1 - sse[k].sum() / sse[ref].sum()
+                r[f"BSS_vs_{ref}_lo"], r[f"BSS_vs_{ref}_hi"] = (np.nan, np.nan) if k == ref else (
+                    float(np.quantile(b, 0.025)), float(np.quantile(b, 0.975)))
+            recs.append(r)
+    return recs
+
+
+def baseline_skill_by_year(oof: pd.DataFrame, groups, c: int = 0) -> pd.DataFrame:
+    d = oof[oof["c"] == c]
+    cols = {**BASELINES, **{g: f"p_{g}" for g in groups}}
+    recs = []
+    for yr, g in d.groupby("year"):
+        y = g["y"].to_numpy()
+        bs = {k: brier(y, g[v].to_numpy()) for k, v in cols.items()}
+        for k in cols:
+            recs.append({"year": int(yr), "forecast": k, "BS": bs[k],
+                         "BSS_vs_static": 1 - bs[k] / bs["static"], "BSS_vs_EE_c": 1 - bs[k] / bs["EE_c"]})
+    return pd.DataFrame(recs)
+
+
 def calibration_by_c(oof: pd.DataFrame, groups, thr=C.HEADLINE_THRESHOLD) -> dict:
     """Calibration-in-the-large and precision at thr on the rows of every checkpoint."""
     out = {}
@@ -435,6 +483,7 @@ def evaluate_all(oof: pd.DataFrame, groups=tuple(F.GROUPS),
     out = {"rows": row_summary(oof, S),
            "probabilistic": prob_by_checkpoint(oof, groups),
            "calibration_by_c": calibration_by_c(oof, groups),
+           "baseline_skill": baseline_skill(oof, groups),
            "stopping_rule": {name: stopping_scores(S.outcome(d), S) for name, d in pols.items()},
            "headline_threshold": C.HEADLINE_THRESHOLD,
            "fixed_thresholds": list(C.FIXED_THRESHOLDS)}

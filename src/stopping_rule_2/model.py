@@ -113,7 +113,10 @@ def run_fold(base, clim, test_year, groups=F.GROUPS):
     g = rows["year"].to_numpy()
     c = rows["c"].to_numpy()
     out = rows.loc[test, ROW_COLS].copy()
-    out["clim_p_success_c"] = X.loc[test, "clim_p_success_c"].to_numpy()
+    # Climatological verification baselines (each leaves out only the row's year here):
+    # the static clim_p_success_c input, EE at c = 0 and at the row's checkpoint, and static.
+    for k in ("clim_p_success_c", "clim_p_ee", "clim_p_ee_c", "clim_p_static"):
+        out[k] = X.loc[test, k].to_numpy()
     # Reference forecast: training-years share of rows meeting the criteria at the same checkpoint.
     br = pd.Series(y[tr]).groupby(c[tr]).mean()
     out["base_rate_train"] = br.reindex(c[test]).to_numpy()

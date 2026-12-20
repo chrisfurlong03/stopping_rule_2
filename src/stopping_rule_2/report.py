@@ -35,6 +35,8 @@ AIFS_PERIODS = {"2000–2017 (ERA5 training years)": (2000, 2017),
                 "2018–2023 (IFS-analysis training years)": (2018, 2023),
                 "2024 (outside AIFS training)": (2024, 2024)}
 RUN3 = C.ROOT / "outputs" / "archive" / "run3_romp_cod2021_345" / "metrics.json"
+# Same design with EE climatology inputs (tried 2026-12-20, slightly worse; not adopted).
+RUN_EE = C.ROOT / "outputs" / "archive" / "run4_romp_ee_clim" / "metrics.json"
 
 
 # --------------------------------------------------------------------------
@@ -153,6 +155,7 @@ def gather():
     w = woreda_names(base["pcodes"])
     seasons = P.season_table(oof, so, w)
     run3 = json.loads(RUN3.read_text()) if RUN3.exists() else None
+    run_ee = json.loads(RUN_EE.read_text()) if RUN_EE.exists() else None
     # May 1 onsets: was the onset criterion already met on some day Apr 16..30?
     ch = base["ch"]
     yi = np.searchsorted(ch["years"], C.MODEL_YEARS)
@@ -164,7 +167,7 @@ def gather():
     first_ask = first.groupby("onset_month")[f"p_{G_FULL}"].agg(
         median="median", below=lambda x: float((x < THR).mean()))
     curve = pd.read_csv(OUT / "tradeoff_curve.csv")
-    return dict(m=m, oof=oof, so=so, final=final, base=base, seasons=seasons, run3=run3,
+    return dict(m=m, oof=oof, so=so, final=final, base=base, seasons=seasons, run3=run3, run_ee=run_ee,
                 aifs_period=aifs_by_period(oof, so), reask=reask_comparison(curve),
                 april_given_may1=float(april[may1].mean()) if may1.any() else np.nan, first_ask=first_ask,
                 coefs=pd.read_csv(OUT / "coefficients_climo_obs_aifs.csv", index_col=[0, 1]),
@@ -264,6 +267,15 @@ def build(d) -> str:
     cal_dev = (cal["mean_p"] - cal["base_rate"]).abs()
     dev_own = float(cal_dev.loc[: C.POOLED_TAIL_FROM - 1].max())
     dev_tail = float(cal_dev.loc[C.POOLED_TAIL_FROM:].max())
+    so_ = d["so"]
+    late = so_[so_["policy"].str.contains("@", regex=False) & (so_["outcome"] != "backstop")
+               & (so_["declared_c"] >= C.POOLED_TAIL_FROM)]
+    if late.empty:
+        tail_txt = "no model rule declares there"
+    else:
+        tail_txt = ("model rules declare there only " + ", ".join(
+            f"{n} time{'s' if n > 1 else ''} at θ = {pol.split('@')[1]}" for pol, n in late.groupby("policy").size().items())
+            + f" in {int(rows_info.get('n_woreda_years_scored', 0)):,} woreda-years")
     calt = cal[["n", "base_rate", "mean_p", "BSS_vs_climatology", "n_at_thr", "precision_at_thr"]].rename(columns={
         "n": "Rows", "base_rate": "Share that are the onset", "mean_p": "Mean forecast",
         "BSS_vs_climatology": "BSS vs climatology", "n_at_thr": f"Rows with p ≥ {THR}",
@@ -273,8 +285,8 @@ def build(d) -> str:
                          f"Rows with p ≥ {THR}": lambda x: f"{int(x):,}",
                          "Share of those that are the onset": lambda x: pct(x, 0)},
                   caption=f"Calibration of the full model at every checkpoint. Climatology here is the training years' share of onsets at the same c. "
-                          f"c = {C.POOLED_TAIL_FROM}–{C.MAX_CHECKPOINT} share one model; the rule never declares there (Section 5.3), "
-                          "so these rows matter only for reading p operationally.")
+                          f"c = {C.POOLED_TAIL_FROM}–{C.MAX_CHECKPOINT} share one model; {tail_txt} (Section 5.4), "
+                          "so these rows matter mainly for reading p operationally.")
 
     # ---------------- rows by checkpoint
     rc = pd.DataFrame({"Rows": rows_info["rows_by_c"], "Share that are the onset": rows_info["base_rate_by_c"]})
@@ -344,6 +356,47 @@ def build(d) -> str:
     t_pb = table(pb, {"Calls": lambda x: f"{int(x):,}", "Share correct": lambda x: pct(x, 1)},
                  caption=f"Precision of the full model's calls at p ≥ {THR}, by the checkpoint at which they were made.")
     low_band = pb["Share correct"].astype(float).idxmin()
+
+    # ---------------- static vs evolving-expectations (EE) climatology baselines
+    bsk = pd.DataFrame(m.get("baseline_skill", []))
+
+    def bk(sub, fc, col):
+        r = bsk[(bsk["subset"] == sub) & (bsk["forecast"] == fc)]
+        return float(r[col].iloc[0]) if len(r) else np.nan
+
+    def bk_ci(sub, fc, ref="EE_c"):
+        return (f"{num(bk(sub, fc, f'BSS_vs_{ref}'), 2)} ({num(bk(sub, fc, f'BSS_vs_{ref}_lo'), 2)}–"
+                f"{num(bk(sub, fc, f'BSS_vs_{ref}_hi'), 2)})")
+
+    subs = [f"c={k}" for k in C.REPORT_CHECKPOINTS] + ["all"]
+    t_base = ""
+    if len(bsk):
+        tb = pd.DataFrame({
+            "Rows": [f"{int(bk(x, 'static', 'n')):,}" for x in subs],
+            "Onset share": [pct(bk(x, "static", "base_rate"), 1) for x in subs],
+            "BS static": [num(bk(x, "static", "BS"), 3) for x in subs],
+            "BS EE": [num(bk(x, "EE_c", "BS"), 3) for x in subs],
+            "BS full model": [num(bk(x, G_FULL, "BS"), 3) for x in subs],
+            "BSS vs static: EE": [num(bk(x, "EE_c", "BSS_vs_static"), 2) for x in subs],
+            "BSS vs static: full": [num(bk(x, G_FULL, "BSS_vs_static"), 2) for x in subs],
+            "BSS vs EE: climatology model": [bk_ci(x, G_CLIMO) for x in subs],
+            "BSS vs EE: full (95% CI)": [bk_ci(x, G_FULL) for x in subs],
+        }, index=[x.replace("c=", "c = ").replace("all", "All rows") for x in subs])
+        tb.index.name = "Rows scored"
+        t_base = table(tb, caption="Brier scores of the static and EE climatologies and of the models, and skill against each. "
+                       "EE is taken at the row's checkpoint (it equals the c = 0 EE up to c = 6, since no spell can fail before c = 7). "
+                       "CIs: year-block bootstrap.")
+    re_ = d.get("run_ee")
+    ee_txt = ""
+    if re_ and HEAD in re_["stopping_rule"]:
+        ro, rp = re_["stopping_rule"][HEAD], re_["probabilistic"]["c=0"]
+        ee_txt = (f"<p><b>EE as a model input was tried and not adopted.</b> With EE climatologies in place of <code>clim_logit_success_c</code> and "
+                  f"<code>clim_logit_dry7</code> (same design, archived in <code>outputs/archive/run4_romp_ee_clim</code>) the c = 0 Brier score was "
+                  f"{num(rp[G_FULL]['BS'], 4)} for the full model and {num(rp[G_CLIMO]['BS'], 4)} for climatology alone (here {num(c0[G_FULL]['BS'], 4)} and "
+                  f"{num(c0[G_CLIMO]['BS'], 4)}), and the headline rule had {pct(ro['false_onset_rate'], 1)} false onsets (here {pct(s_head['false_onset_rate'], 1)}). "
+                  "Two reasons: EE rests on far fewer cases (about one first ask per woreda-year, against every wet-spell day for the static input, most of them "
+                  "after onset, which measure how reliable the rains are near that date), and the model already learns the EE condition, because it is trained "
+                  "and calibrated only on rows asked before onset. EE is therefore used as a baseline, as in the paper, and not as an input.</p>")
 
     # ---------------- features table
     feats = pd.DataFrame([
@@ -506,10 +559,14 @@ def build(d) -> str:
   <li><b>Re-asking cuts delay but adds false onsets.</b> At p ≥ {THR}, asking each wet spell only once (then waiting for confirmation by observation) gives
   {pct(s_once['false_onset_rate'], 1)} false onsets, but {pct(s_once['backstop_rate'])} of onsets then wait for confirmation and the mean delay is {num(s_once['mean_delay_correct'], 1)} days.
   Re-asking gives a false start many chances to cross the threshold. Compared at equal false-onset rates the two are close: at most 5% false onsets the least mean delay is
-  {num(rq[('model', 0.05)], 1)} days re-asking vs {num(rq[('model_once', 0.05)], 1)} asking once, and at most 10% it is {num(rq[('model', 0.10)], 1)} vs {num(rq[('model_once', 0.10)], 1)} (Section 5.4).</li>
+  {num(rq[('model', 0.05)], 1)} days re-asking vs {num(rq[('model_once', 0.05)], 1)} asking once, and at most 10% it is {num(rq[('model', 0.10)], 1)} vs {num(rq[('model_once', 0.10)], 1)} (Section 5.5).</li>
   <li><b>AIFS adds skill, most of it after the first ask.</b> At c = 0 the full model's BSS is {num(c0[G_FULL]['BSS_vs_always_yes'], 2)} against {num(c0[G_CLIMO]['BSS_vs_always_yes'], 2)} for climatology alone
   (AUC {num(c0[G_FULL]['AUC'], 2)} vs {num(c0[G_CLIMO]['AUC'], 2)}). Realtime antecedent observations add nothing at c = 0, but the banked watch days help from c = 3 on.
   At c = 7 the full model reaches BSS {num(prob['c=7'][G_FULL]['BSS_vs_always_yes'], 2)} (AUC {num(prob['c=7'][G_FULL]['AUC'], 2)}).</li>
+  <li><b>It beats an evolving-expectations baseline (Section 5.3).</b> Following Aitken et al. (2026), skill is also measured against static climatology,
+  which ignores that onset has not yet happened, and against an evolving-expectations (EE) climatology, which knows it. EE alone has BSS {num(bk('c=0', 'EE_c', 'BSS_vs_static'), 2)}
+  against static climatology at c = 0, so most of the gain over a static reference is the EE update. The full model beats EE at every checkpoint:
+  BSS {bk_ci('c=0', G_FULL)} at c = 0 and {bk_ci('c=10', G_FULL)} at c = 10. EE as a model input instead of the static climatology was tried and did slightly worse.</li>
   <li><b>Where it still goes wrong (Section 6).</b> False onsets come only from the {pct(share_fs)} of woreda-years with a false start before the onset; in those
   the rule accepts a false start {pct(false_given_fs)} of the time. They cluster in a few years ({", ".join(str(y) for y in worst_false.index[:3])}).
   Delay concentrates on onsets on May 1 itself ({num(mo.loc['May 1', 'mean_delay_correct'], 1)} d), in a few years ({", ".join(str(y) for y in worst_delay.index[:3])}),
@@ -598,7 +655,7 @@ Forecast dry days use the same 1 mm threshold as the onset definition, with no b
   A single model pooled over all checkpoints was tried first: dominated by the many late-checkpoint rows, it ranked the c = 0 cases worse than climatology alone.</li>
   <li><b>Calibration:</b> isotonic, with <code>CalibratedClassifierCV</code> over {C.CAL_FOLDS} year-grouped folds, so probabilities can be read against fixed thresholds.
   No threshold is tuned: θ ∈ {{{", ".join(str(t) for t in C.FIXED_THRESHOLDS)}}} are fixed in advance, with θ = {THR} as the headline.</li>
-  <li><b>Validation:</b> leave-one-year-out cross-validation over 2000–2024. Climatology for a row from year <i>y</i> leaves out both <i>y</i> and the test year.</li>
+  <li><b>Validation:</b> leave-one-year-out cross-validation over 2000–2024. Climatology for a row from year <i>y</i> leaves out both <i>y</i> and the test year. The EE baseline uses the decision rows of every CHIRPS year 1998–2025 (no AIFS needed).</li>
   <li><b>Operational model:</b> the same per-checkpoint models fitted on all years ({final['calibration']} calibration, {len(final['features'])} features;
   the c = {C.POOLED_TAIL_FROM}–{C.MAX_CHECKPOINT} model uses {len(final['model'].tail_cols)} of them plus checkpoint indicators).</li>
 </ul>
@@ -621,7 +678,23 @@ forecasts the training years' share of onsets among the rows at the same checkpo
 </details>
 {figure("p_by_checkpoint.png", "Forecast probability by checkpoint", f"Full model forecasts for the asked spell, by checkpoint: true onsets (y = 1) and false starts (y = 0). Median and interquartile band; the dashed line is p = {THR}.")}
 
-<h3>5.3 Stopping rule at fixed thresholds</h3>
+<h3>5.3 Against static and evolving-expectations climatology</h3>
+<p>Aitken et al. (2026, arXiv:2603.07893) argue that a forecast should be judged against what users already know without it. For onset, that means an
+<b>evolving-expectations (EE)</b> climatology that conditions on onset not having happened yet, rather than a <b>static</b> climatology that does not.
+Both are adapted here to the question each row asks (is this spell the onset?), from CHIRPS 1998–2025 leaving out the row's year, with ±15-day smoothing:</p>
+<ul>
+  <li><b>Static:</b> onsets as a share of all new wet spells near day t (first day of a run of wet-spell days), including those after that year's onset.
+  Late in the season it assumes onset has probably happened already, so its mean forecast is {pct(bk('c=0', 'static', 'mean_p'))} at c = 0 against an onset share of {pct(bk('c=0', 'static', 'base_rate'))}.</li>
+  <li><b>EE:</b> the onset share of the other years' decision rows at the same checkpoint near day t. A row is asked only once every earlier spell has visibly failed,
+  so EE knows that onset has not happened before t and, at c &gt; 0, that the spell is still alive. It is uncalibrated, as in the paper.</li>
+</ul>
+<p>The paper's criterion for dissemination is beating EE, not beating zero.</p>
+{t_base}
+{ee_txt}
+{figure("baseline_skill.png", "Skill against static and EE climatology", "Brier score (A), skill against static climatology (B) and against the EE climatology (C), by checkpoint.")}
+{figure("baseline_by_year.png", "Skill against static and EE climatology by year", "Skill against static climatology (A) and against EE (B) by year, at c = 0.")}
+
+<h3>5.4 Stopping rule at fixed thresholds</h3>
 {t_sr}
 {figure("stopping_rule_outcomes.png", "Stopping-rule outcomes",
         "Outcome of each rule per woreda-year: a false onset, or the true onset declared by the rule at c = 0 or after 1–7 or 8–20 banked clean days, "
@@ -633,7 +706,7 @@ forecasts the training years' share of onsets among the rows at the same checkpo
 {figure("delay_hist.png", "Distribution of decision delay", "Checkpoint at which the true onset is declared, as a share of onset woreda-years: by the rule, or (light) confirmed by observation.")}
 {t_ci}
 
-<h3>5.4 What re-asking buys</h3>
+<h3>5.5 What re-asking buys</h3>
 {figure("reask_value.png", "Value of re-asking",
         "Full model re-asked at every checkpoint (solid) vs each wet spell asked once and then left to confirmation by observation (dashed), and the run 3 design "
         "(asked once, no confirmation; dates can be late). Lower and further left is better.")}
@@ -648,13 +721,13 @@ Either way the speed comes from the model's calls, not from confirmation by obse
 earlier rejections is a selected case: the spell had to fall short before crossing the line. Calls made at {low_band} are correct only {pct(float(pb.loc[low_band, 'Share correct']), 0)}
 of the time at p ≥ {THR}. The season-level precision of the rule ({pct(s_head['precision'], 0)}) is what a user experiences.</p>
 
-<h3>5.5 Spatial skill and delay</h3>
+<h3>5.6 Spatial skill and delay</h3>
 {figure("maps.png", "Maps", f"Left: per-woreda BSS of the full model at c = 0 against always-yes (positive in {pct(n_pos_bss)} of the woredas where it is defined). "
         f"Middle: change in that BSS from adding AIFS (positive in {pct(n_pos_gain)}). Right: mean decision delay of correctly declared onsets at p ≥ {THR}. "
         f"Hatched: {n_undef} woredas where every c = 0 row was the onset, so always-yes is perfect and BSS is undefined. "
         "Where nearly every first ask is the onset, the baseline's Brier score is tiny and BSS becomes unstable.")}
 
-<h3>5.6 Model coefficients</h3>
+<h3>5.7 Model coefficients</h3>
 {figure("coefficients.png", "Coefficient plot", "Standardized coefficients of the full model at c = 0 and c = 10, across CV folds.")}
 <p class="note">The largest coefficients are {", ".join(f"<code>{c}</code>" for c in top0)} at c = 0 and {", ".join(f"<code>{c}</code>" for c in cf10)} at c = 10.
 The AIFS features are strongly collinear (correlations up to 0.97 at c = 0), so the L2 penalty shares weight between them and some take the opposite sign
@@ -703,7 +776,7 @@ The calibrated probabilities are unaffected, but no single coefficient should be
   It enters the first forecast day of the {pct(float((d['base']['rows']['fcst_age'] == 0).mean()))} of rows whose decision day is an init day; <code>fcst_age</code> enters the model only linearly, so it cannot absorb this.</li>
   <li><b>Season window:</b> searching only from May 1 means {pct(may1)} of onset woreda-years have T* on May 1; in {pct(d['april_given_may1'])} of these the criteria were already met in the second half of April.</li>
   <li><b>Fixed thresholds across checkpoints:</b> the same θ applies at every checkpoint. Because re-asks are repeated chances, the season-level false-onset rate is
-  higher than a per-row reading of θ suggests (Section 5.4).</li>
+  higher than a per-row reading of θ suggests (Section 5.5).</li>
   <li><b>Correlated woredas:</b> woredas within a year are spatially correlated, so the year-block bootstrap (25 independent seasons) is the honest measure of uncertainty.</li>
 </ul>
 {t_ap}
