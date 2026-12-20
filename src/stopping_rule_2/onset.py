@@ -23,10 +23,20 @@ def _window_sum(r: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
-def wet_spell(r: np.ndarray, n: int = C.WET_SPELL_DAYS, mm: float = C.WET_SPELL_MM) -> np.ndarray:
-    """True on day t if r[t:t+n] totals at least `mm`."""
+def wet_spell(
+    r: np.ndarray,
+    n: int = C.WET_SPELL_DAYS,
+    mm: float = C.WET_SPELL_MM,
+    day_mm: float = C.WET_DAY_MM,
+) -> np.ndarray:
+    """True on day t if every day of r[t:t+n] has at least `day_mm` and the total exceeds `mm`.
+
+    Matches ROMP's wet-spell test: all days >= wet_init and the sum strictly > threshold.
+    """
+    r = np.asarray(r, dtype=float)
     with np.errstate(invalid="ignore"):
-        return _window_sum(r, n) >= mm
+        all_wet = _window_sum((r >= day_mm).astype(float), n) >= n
+        return all_wet & (_window_sum(r, n) > mm)
 
 
 def max_dry_run(dry: np.ndarray) -> np.ndarray:
@@ -91,10 +101,44 @@ def onset_label(r: np.ndarray) -> np.ndarray:
 
     Float array: 1/0, NaN where the look-ahead is incomplete.
     """
-    wet = _window_sum(r, C.WET_SPELL_DAYS)
+    wet_sum = _window_sum(r, C.WET_SPELL_DAYS)
     dry = dry_spell_ahead(r)
-    out = np.where(wet >= C.WET_SPELL_MM, 1.0 - dry, 0.0)
-    return np.where(np.isnan(dry) | np.isnan(wet), np.nan, out)
+    out = np.where(wet_spell(r), 1.0 - dry, 0.0)
+    return np.where(np.isnan(dry) | np.isnan(wet_sum), np.nan, out)
+
+
+# Sentinel checkpoint for a watch window that never contains a dry spell.
+NO_FAIL = 99
+
+
+def fail_checkpoint(
+    r: np.ndarray,
+    start_lag: int = C.WET_SPELL_DAYS,
+    n: int = C.CHECK_DAYS,
+    thr: float = C.DRY_DAY_MM,
+    run: int = C.DRY_SPELL_DAYS,
+) -> np.ndarray:
+    """First checkpoint at which the watch window of day t is known to fail.
+
+    The watch window is r[t+start_lag : t+start_lag+n]. At checkpoint c
+    (decision day t+start_lag+c) its first c days are observed. If a dry spell
+    of `run` days first completes on day e of the window, the window is known
+    to fail from c = e - t - start_lag + 1 (between `run` and `n`). Returns
+    that c, NO_FAIL if the window has no dry spell, and NaN where the window
+    runs past the end of the array.
+    """
+    r = np.asarray(r, dtype=float)
+    T = r.shape[0]
+    done = dry_run_ending(r < thr) >= run  # done[e]: a dry spell completes on day e
+    out = np.full(r.shape, float(NO_FAIL))
+    for c in range(n, run - 1, -1):  # descending, so the smallest c wins
+        e = start_lag + c - 1  # day of completion relative to t
+        hit = np.zeros(r.shape, dtype=bool)
+        if T > e:
+            hit[: T - e] = done[e:]
+        out = np.where(hit, float(c), out)
+    out[max(T - (start_lag + n) + 1, 0) :] = np.nan
+    return out
 
 
 def first_true(mask: np.ndarray, axis: int = 0) -> np.ndarray:

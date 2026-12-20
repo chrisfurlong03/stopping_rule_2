@@ -1,4 +1,20 @@
-"""Verification: probabilistic, deterministic and stopping-rule metrics."""
+"""Verification: probabilistic scores by checkpoint and the stopping rule.
+
+Decision rows (see ``features.decision_rows``) ask about the earliest alive
+wet spell of a woreda-year on each decision day D, at checkpoint c (clean
+watch days already observed). The stopping rule walks through a woreda-year's
+rows in order of D and declares onset on the first row it accepts; if it
+accepts none and the season has an onset, the onset is confirmed by
+observation at the season's ``confirm_c`` (the first checkpoint at which no
+7-day dry spell can still fit in T*'s watch window: 15..21, mean about 15.5;
+the observational backstop). A season without an onset that is never
+declared is a correct silence.
+
+Because every row has t <= T*, a declared date is either the true onset or
+earlier (a false onset); it can never be late. What re-asking costs is
+decision delay: the checkpoint c at which the true onset is declared, i.e.
+the days between the earliest possible call (T*+3) and the call.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +25,11 @@ from sklearn.metrics import roc_auc_score
 from . import config as C
 from . import features as F
 
-BASELINE = "wet_spell"  # p = 1 for every wet-spell day
+BASELINE = "wet_spell"  # declare the first wet spell (p = 1 on every row)
+CONFIRM = "confirm"  # declare only when observation settles the onset (c = confirm_c)
+ONCE = "once"  # policy suffix: each wet spell asked only on its first row
+FULL = "climo+obs+aifs"
+C_BANDS = ((0, 0), (1, 3), (4, 7), (8, 10), (11, C.MAX_CHECKPOINT))
 
 
 def brier(y, p):
@@ -29,26 +49,52 @@ def contingency(y, yes):
             "POD": pod, "POFD": pofd, "FAR": far, "PSS": pod - pofd}
 
 
-def prob_scores(df: pd.DataFrame, group: str) -> dict:
+def prob_scores(df: pd.DataFrame, group: str, thresholds=C.FIXED_THRESHOLDS) -> dict:
     y = df["y"].to_numpy()
     p = df[f"p_{group}"].to_numpy()
     bs = brier(y, p)
-    bs_ws = brier(y, np.ones_like(p))
+    bs_yes = brier(y, np.ones_like(p))
     bs_clim = brier(y, df["base_rate_train"].to_numpy())
     out = {
         "n": len(y),
         "base_rate": float(y.mean()),
+        "mean_p": float(p.mean()),
         "BS": bs,
-        "BS_wet_spell_baseline": bs_ws,
+        "BS_always_yes": bs_yes,
         "BS_climatology": bs_clim,
-        "BSS_vs_wet_spell": 1 - bs / bs_ws,
-        "BSS_vs_climatology": 1 - bs / bs_clim,
+        "BSS_vs_always_yes": 1 - bs / bs_yes if bs_yes > 0 else np.nan,
+        "BSS_vs_climatology": 1 - bs / bs_clim if bs_clim > 0 else np.nan,
         "AUC": float(roc_auc_score(y, p)) if 0 < y.mean() < 1 else np.nan,
     }
-    yes = p >= df[f"thr_{group}"].to_numpy()
-    out.update(contingency(y, yes))
-    # The wet-spell baseline always says yes: POD = POFD = 1, PSS = 0.
-    out["PSS_wet_spell_baseline"] = contingency(y, np.ones_like(yes))["PSS"]
+    for thr in thresholds:
+        out[f"at_{thr}"] = contingency(y, p >= thr)
+    return out
+
+
+def prob_by_checkpoint(oof: pd.DataFrame, groups, checkpoints=C.REPORT_CHECKPOINTS) -> dict:
+    """Scores on the rows at each reported checkpoint, plus all rows pooled."""
+    out = {}
+    for k in checkpoints:
+        d = oof[oof["c"] == k]
+        out[f"c={k}"] = {g: prob_scores(d, g) for g in groups}
+    out["all"] = {g: prob_scores(oof, g) for g in groups}
+    return out
+
+
+def calibration_by_c(oof: pd.DataFrame, groups, thr=C.HEADLINE_THRESHOLD) -> dict:
+    """Calibration-in-the-large and precision at thr on the rows of every checkpoint."""
+    out = {}
+    for g in groups:
+        recs = []
+        for k, d in oof.groupby("c"):
+            y, p = d["y"].to_numpy(), d[f"p_{g}"].to_numpy()
+            bs_clim = brier(y, d["base_rate_train"].to_numpy())
+            hi = p >= thr
+            recs.append({"c": int(k), "n": len(d), "base_rate": float(y.mean()), "mean_p": float(p.mean()),
+                         "BSS_vs_climatology": 1 - brier(y, p) / bs_clim if bs_clim > 0 else np.nan,
+                         "n_at_thr": int(hi.sum()),
+                         "precision_at_thr": float(y[hi].mean()) if hi.any() else np.nan})
+        out[g] = recs
     return out
 
 
@@ -67,36 +113,67 @@ def reliability(y, p, bins=10):
 # --------------------------------------------------------------------------
 # Stopping rule
 # --------------------------------------------------------------------------
-#
-# A rule declares onset at the first wet-spell day of a woreda-year with
-#     p >= threshold * decay**k,
-# where k is the number of earlier, separate wet spells (runs of consecutive
-# candidate days) in that woreda-year. decay = 1 is a constant threshold;
-# decay < 1 asks for less evidence after each rejected wet spell.
-#
-# A woreda-year where the rule never declares is scored as declared on the
-# last season day (SEASON_LEN), i.e. as late, so a rule cannot look good by
-# staying silent.
-class Seasons:
-    """Candidate rows grouped into woreda-year sequences, for fast simulation."""
+def season_grid(ch: dict, years) -> pd.DataFrame:
+    """Every woreda-year of the evaluation, with its true onset (-1 if none).
 
-    def __init__(self, df: pd.DataFrame):
-        d = df[["year", "ip", "t", "y", "true_onset"]]
-        order = np.lexsort((d["t"].to_numpy(), d["ip"].to_numpy(), d["year"].to_numpy()))
+    Includes woreda-years without a single wet spell, which have no decision
+    rows; ``Decisions`` counts them as correctly silent no-onset seasons.
+    """
+    years = np.sort(np.asarray(list(years)))
+    onset = ch["onset"][np.searchsorted(ch["years"], years)]
+    n_p = onset.shape[1]
+    return pd.DataFrame({"year": np.repeat(years, n_p), "ip": np.tile(np.arange(n_p), len(years)),
+                         "true_onset": onset.ravel().astype(int)})
+
+
+class Decisions:
+    """Decision rows grouped into woreda-years, in decision-day order.
+
+    ``seasons`` (optional; see ``season_grid``) lists every woreda-year being
+    evaluated. Those without any decision row (no wet spell all season) are
+    appended after the others as seasons the rule cannot call.
+    """
+
+    def __init__(self, df: pd.DataFrame, seasons: pd.DataFrame | None = None):
+        year, ip, D = (df[k].to_numpy() for k in ("year", "ip", "D"))
+        order = np.lexsort((D, ip, year))
         self.order = order
-        year, ip = d["year"].to_numpy()[order], d["ip"].to_numpy()[order]
-        self.t = d["t"].to_numpy()[order]
-        self.y = d["y"].to_numpy()[order]
-        new_wy = np.r_[True, (year[1:] != year[:-1]) | (ip[1:] != ip[:-1])]
-        self.gid = np.cumsum(new_wy) - 1
-        self.starts = np.flatnonzero(new_wy)
-        self.n = len(self.starts)
-        new_spell = new_wy | np.r_[True, np.diff(self.t) != 1]
-        cs = np.cumsum(new_spell)
-        self.k = cs - cs[self.starts][self.gid]  # spell index within woreda-year
+        year, ip = year[order], ip[order]
+        self.t, self.c, self.D, self.y = (df[k].to_numpy()[order] for k in ("t", "c", "D", "y"))
+        new = np.r_[True, (year[1:] != year[:-1]) | (ip[1:] != ip[:-1])]
+        if (np.diff(self.D)[~new[1:]] <= 0).any():
+            raise ValueError("more than one decision row per woreda-year and day")
+        self.gid = np.cumsum(new) - 1
+        self.starts = np.flatnonzero(new)
+        # a spell's rows are consecutive (it is asked until it fails or is settled)
+        self.first_ask = new | np.r_[True, self.t[1:] != self.t[:-1]]
         self.year, self.ip = year[self.starts], ip[self.starts]
-        to = d["true_onset"].to_numpy()[order][self.starts].astype(float)
-        self.true_onset = np.where(to >= 0, to, np.nan)
+        self.true_onset = df["true_onset"].to_numpy()[order][self.starts].astype(int)
+        if "confirm_c" in df:
+            self.confirm_c = df["confirm_c"].to_numpy()[order][self.starts].astype(int)
+        else:  # rows without observational settlement: confirmed once the window is complete
+            self.confirm_c = np.where(self.true_onset >= 0, C.CHECK_DAYS, -1)
+        self.n_with_rows = len(self.starts)
+        if seasons is not None:
+            self._add_rowless(seasons)
+        self.n = len(self.year)
+        self.has_onset = self.true_onset >= 0
+
+    def _add_rowless(self, seasons: pd.DataFrame) -> None:
+        have = pd.MultiIndex.from_arrays([self.year, self.ip])
+        grid = pd.MultiIndex.from_arrays([seasons["year"].to_numpy(), seasons["ip"].to_numpy()])
+        if not have.isin(grid).all():
+            raise ValueError("decision rows for woreda-years outside the season grid")
+        onset = pd.Series(seasons["true_onset"].to_numpy(), index=grid)
+        if (onset.reindex(have).to_numpy() != self.true_onset).any():
+            raise ValueError("true onset of the decision rows differs from the season grid")
+        miss = ~grid.isin(have)
+        if (onset.to_numpy()[miss] >= 0).any():
+            raise ValueError("a woreda-year with an onset has no decision rows")
+        self.year = np.r_[self.year, grid.get_level_values(0)[miss]]
+        self.ip = np.r_[self.ip, grid.get_level_values(1)[miss]]
+        self.true_onset = np.r_[self.true_onset, onset.to_numpy()[miss]].astype(int)
+        self.confirm_c = np.r_[self.confirm_c, np.full(int(miss.sum()), -1)].astype(int)
 
     def sorted(self, x) -> np.ndarray:
         return np.asarray(x)[self.order]
@@ -109,165 +186,261 @@ class Seasons:
         out[u] = idx[pos]
         return out
 
-    def outcome(self, first: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """(declared day or NaN, declared_ok or NaN, false-onset flag)."""
-        ok = first >= 0
-        f = np.maximum(first, 0)
-        declared = np.where(ok, self.t[f], np.nan)
-        declared_ok = np.where(ok, self.y[f], np.nan)
-        return declared, declared_ok, ok & (declared_ok == 0)
-
-    def false_and_late(self, decide: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Per woreda-year false-onset flag and days late (never declared = season end)."""
-        declared, _, false = self.outcome(self.first(decide))
-        eff = np.where(np.isnan(declared), C.SEASON_LEN, declared)
-        late = np.nan_to_num(np.clip(eff - self.true_onset, 0, None))
-        return false, late
-
-
-def stop_cost(false, late, lam: float) -> float:
-    """Mean season cost: lam days per false onset plus days late."""
-    return float(np.mean(lam * np.asarray(false, float) + late))
+    def outcome(self, decide: np.ndarray) -> dict:
+        """Per woreda-year result of declaring on the first accepted row."""
+        f = self.first(decide)
+        called = f >= 0
+        fi = np.maximum(f, 0)
+        false = called & (self.y[fi] == 0)
+        backstop = ~called & self.has_onset
+        t = np.where(called, self.t[fi], np.where(self.has_onset, self.true_onset, -1))
+        c = np.where(called, self.c[fi], np.where(backstop, self.confirm_c, -1))
+        if (self.has_onset & (t > self.true_onset)).any():
+            raise AssertionError("declared after the true onset")
+        return {"called": called, "false": false, "backstop": backstop,
+                "silent": ~called & ~self.has_onset, "t": t, "c": c}
 
 
-def simulate_stopping_rule(df: pd.DataFrame, group: str | None, rule: str | None = None,
-                           seasons: Seasons | None = None) -> pd.DataFrame:
-    """Per woreda-year outcome of a stopping rule.
-
-    group=None -> baseline: declare at the first wet-spell day.
-    Otherwise uses p_{group} with per-row columns thr_{group}[__rule] and
-    decay_{group}[__rule] (decay defaults to 1).
-    """
-    S = seasons or Seasons(df)
-    if group is None:
-        decide = np.ones(len(S.t), bool)
-    else:
-        sfx = f"__{rule}" if rule else ""
-        p = S.sorted(df[f"p_{group}"])
-        thr = S.sorted(df[f"thr_{group}{sfx}"])
-        dcol = f"decay_{group}{sfx}"
-        decay = S.sorted(df[dcol]) if dcol in df else 1.0
-        decide = p >= thr * decay ** S.k
-    declared, declared_ok, _ = S.outcome(S.first(decide))
-    res = pd.DataFrame({"year": S.year, "ip": S.ip, "true_onset": S.true_onset,
-                        "declared": declared, "declared_ok": declared_ok})
-    res["error"] = res["declared"] - res["true_onset"]
-    res["error_eff"] = res["declared"].fillna(C.SEASON_LEN) - res["true_onset"]
-    return res
-
-
-def stopping_scores(sr: pd.DataFrame, lams=C.FALSE_ONSET_COST_DAYS_GRID) -> dict:
-    """Season-level scores. Never-declared woreda-years count as declared on the
-    last season day (in MAE, bias, late and cost); the false-onset rate is the
-    share of all woreda-years."""
-    declared = sr["declared"].notna()
-    false = (declared & (sr["declared_ok"] == 0)).to_numpy()
-    has = sr["true_onset"].notna()
-    e = sr.loc[has, "error_eff"]
-    late = np.nan_to_num(np.clip(sr["error_eff"].to_numpy(), 0, None))
-    out = {
-        "n_woreda_years": len(sr),
-        "declared_rate": float(declared.mean()),
-        "false_onset_rate": float(false.mean()),
-        "MAE_days": float(e.abs().mean()),
-        "mean_days_late": float(late.mean()),
-        "bias_days": float(e.mean()),
-        "median_error_days": float(e.median()),
-        "within_7d": float((e.abs() <= 7).mean()),
-        "early_rate": float((e < 0).mean()),
-        "late_rate": float((e > 0).mean()),
-        "exact_rate": float((e == 0).mean()),
+def season_parts(o: dict, S: Decisions) -> dict:
+    """Per woreda-year numerators/denominators of the stopping-rule scores."""
+    on = S.has_onset
+    ok = on & ~o["false"]  # onset seasons declared on the right day (by the model or the backstop)
+    return {
+        "one": np.ones(S.n),
+        "on": on.astype(float),
+        "off": (~on).astype(float),
+        "false": o["false"].astype(float),
+        "false_on": (o["false"] & on).astype(float),
+        "false_off": (o["false"] & ~on).astype(float),
+        "ok": ok.astype(float),
+        "delay": np.where(ok, o["c"], 0).astype(float),
+        "abs_err": np.where(on, np.abs(o["t"] - S.true_onset), 0).astype(float),
+        "early_false": np.where(o["false"] & on, S.true_onset - o["t"], 0).astype(float),
+        "backstop": o["backstop"].astype(float),
+        "calls": o["called"].astype(float),
+        "good_calls": (o["called"] & ~o["false"]).astype(float),
+        "lead": np.where(ok, S.confirm_c - o["c"], 0).astype(float),  # days gained on observation
+        **{f"ok_by_c{k}": (ok & (o["c"] <= k)).astype(float) for k in (0, 3, 7, 10, C.MAX_CHECKPOINT)},
     }
-    for lam in lams:
-        out[f"cost_lambda{lam}"] = stop_cost(false, late, lam)
+
+
+# score name -> (numerator, denominator) over woreda-years
+RATIOS = {
+    "false_onset_rate": ("false", "one"),
+    "false_onset_rate_onset_years": ("false_on", "on"),
+    "false_onset_rate_no_onset_years": ("false_off", "off"),
+    "exact_date_rate": ("ok", "on"),
+    "mean_delay_days": ("delay", "one"),
+    "mean_delay_correct": ("delay", "ok"),
+    "backstop_rate": ("backstop", "on"),
+    "precision": ("good_calls", "calls"),
+    "MAE_days": ("abs_err", "on"),
+    "mean_days_early_false": ("early_false", "false_on"),
+    "mean_lead_vs_confirmation": ("lead", "ok"),
+    **{f"declared_by_c{k}": (f"ok_by_c{k}", "on") for k in (0, 3, 7, 10, C.MAX_CHECKPOINT)},
+}
+
+
+def _ratio(num, den):
+    return float(num / den) if den > 0 else np.nan
+
+
+def stopping_scores(o: dict, S: Decisions) -> dict:
+    parts = season_parts(o, S)
+    out = {"n_woreda_years": S.n, "n_onset_years": int(S.has_onset.sum())}
+    for k, (a, b) in RATIOS.items():
+        out[k] = _ratio(parts[a].sum(), parts[b].sum())
+    ok = S.has_onset & ~o["false"]
+    out["median_delay_correct"] = float(np.median(o["c"][ok])) if ok.any() else np.nan
     return out
 
 
-def tradeoff_curve(oof: pd.DataFrame, groups, thresholds=None) -> pd.DataFrame:
-    """False-onset rate vs mean days late over constant thresholds (pooled OOF).
+def policies(oof: pd.DataFrame, S: Decisions, groups, thresholds=C.FIXED_THRESHOLDS) -> dict:
+    """name -> boolean accept mask over the sorted decision rows.
 
-    Thresholds are swept, not tuned, so this traces each model's attainable
-    trade-off; the baseline is the single point at threshold 0.
+    Every policy falls back on observational settlement (the backstop) when it
+    accepts no row, so ``wait{k}`` declares at c = k or at settlement if sooner.
+    ``{g}@{thr}|once`` asks each wet spell only on its first row (c = 0 for
+    almost all spells; c = 6 for a spell first asked when an earlier one failed).
     """
-    S = Seasons(oof)
-    thresholds = np.round(np.arange(0.0, 0.99, 0.01), 2) if thresholds is None else thresholds
-    rows = []
+    c = S.c
+    out = {BASELINE: np.ones(len(c), bool)}
+    for k in C.WAIT_DAYS[1:]:
+        name = CONFIRM if k >= C.CHECK_DAYS else f"wait{k}"
+        out[name] = c >= k if k < C.CHECK_DAYS else np.zeros(len(c), bool)
     for g in groups:
         p = S.sorted(oof[f"p_{g}"])
         for thr in thresholds:
-            false, late = S.false_and_late(p >= thr)
-            rows.append({"group": g, "threshold": thr, "false_onset_rate": false.mean(),
-                         "mean_days_late": late.mean()})
+            out[f"{g}@{thr}"] = p >= thr
+            out[f"{g}@{thr}|{ONCE}"] = (p >= thr) & S.first_ask
+    return out
+
+
+GROUP_LABEL = {"climo": "Climatology", "climo+obs": "Climatology + obs",
+               "climo+obs+aifs": "Climatology + obs + AIFS"}
+
+
+def policy_label(name: str) -> str:
+    if name == BASELINE:
+        return "Wet-spell baseline (first wet spell)"
+    if name == CONFIRM:
+        return "Wait until observation settles the onset"
+    if name.startswith("wait"):
+        return f"Observation only: wait {name[4:]} clean days"
+    g, rest = name.split("@")
+    thr, _, once = rest.partition("|")
+    return f"{GROUP_LABEL[g]}, p ≥ {thr}" + (", asked once" if once else "")
+
+
+def precision_by_band(o: dict, S: Decisions) -> pd.DataFrame:
+    """Share of model calls that are correct, by the checkpoint of the call."""
+    called = o["called"]
+    recs = []
+    for lo, hi in C_BANDS:
+        m = called & (o["c"] >= lo) & (o["c"] <= hi)
+        recs.append({"band": f"{lo}" if lo == hi else f"{lo}-{hi}", "calls": int(m.sum()),
+                     "precision": _ratio((m & ~o["false"]).sum(), m.sum())})
+    return pd.DataFrame(recs)
+
+
+def tradeoff_curve(oof: pd.DataFrame, groups, S: Decisions | None = None) -> pd.DataFrame:
+    """False-onset rate vs decision delay as the fixed threshold is swept.
+
+    Also traces the observation-only rule (wait k clean days, k = 0..21) and
+    the full model asking each wet spell once (kind ``model_once``).
+    """
+    S = S if S is not None else Decisions(oof)
+    rows = []
+
+    def add(kind, group, x, decide):
+        o = S.outcome(decide)
+        s = stopping_scores(o, S)
+        rows.append({"kind": kind, "group": group, "x": x, **{k: s[k] for k in (
+            "false_onset_rate", "mean_delay_days", "mean_delay_correct", "backstop_rate",
+            "precision", "MAE_days")}})
+
+    thr = np.round(np.arange(0.0, 1.0, 0.01), 2)
+    for g in groups:
+        p = S.sorted(oof[f"p_{g}"])
+        for x in thr:
+            add("model", g, x, p >= x)
+    p = S.sorted(oof[f"p_{FULL}"])
+    for x in thr:
+        add("model_once", FULL, x, (p >= x) & S.first_ask)
+    for k in range(C.CHECK_DAYS + 1):
+        add("wait", "obs_only", k, S.c >= k if k < C.CHECK_DAYS else np.zeros(len(S.c), bool))
     return pd.DataFrame(rows)
+
+
+def season_outcomes(oof: pd.DataFrame, S: Decisions, pols: dict, pcodes=None) -> pd.DataFrame:
+    """Long table: one row per (policy, woreda-year)."""
+    frames = []
+    for name, decide in pols.items():
+        o = S.outcome(decide)
+        kind = np.select([o["false"], o["backstop"], o["silent"]], ["false", "backstop", "silent"],
+                         "correct_call")
+        frames.append(pd.DataFrame({
+            "policy": name, "year": S.year, "ip": S.ip, "true_onset": S.true_onset,
+            "confirm_c": S.confirm_c, "declared_t": o["t"], "declared_c": o["c"], "outcome": kind,
+        }))
+    out = pd.concat(frames, ignore_index=True)
+    if pcodes is not None:
+        out["pcode"] = np.asarray(pcodes)[out["ip"]]
+    return out
 
 
 # --------------------------------------------------------------------------
 # Bootstrap by year
 # --------------------------------------------------------------------------
-def bootstrap(oof: pd.DataFrame, groups, n=C.N_BOOTSTRAP, seed=C.RANDOM_SEED) -> pd.DataFrame:
-    """Year-block bootstrap CIs for key scores (pre-onset set + stopping rule)."""
+BOOT_SCORES = ("false_onset_rate", "mean_delay_days", "mean_delay_correct", "backstop_rate",
+               "MAE_days", "precision")
+
+
+def bootstrap(oof: pd.DataFrame, groups, n=C.N_BOOTSTRAP, seed=C.RANDOM_SEED,
+              thr=C.HEADLINE_THRESHOLD, seasons: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Year-block bootstrap CIs (25 seasons resampled with replacement).
+
+    Stopping-rule scores at the headline threshold, BSS at c = 0, and paired
+    differences on the same resampled years.
+    """
     rng = np.random.default_rng(seed)
-    years = np.sort(oof["year"].unique())
-    pre = oof[oof["pre_onset"]]
-    by_year_pre = {y: g for y, g in pre.groupby("year")}
-    S = Seasons(oof)
-    sr = {g: simulate_stopping_rule(oof, g, seasons=S) for g in groups}
-    sr[BASELINE] = simulate_stopping_rule(oof, None, seasons=S)
-    sr_by_year = {k: {y: g for y, g in v.groupby("year")} for k, v in sr.items()}
-    recs = []
-    for _ in range(n):
-        ys = rng.choice(years, size=len(years), replace=True)
-        P = pd.concat([by_year_pre[y] for y in ys])
-        rec = {}
-        yv = P["y"].to_numpy()
-        bs_ws = brier(yv, 1.0)
-        for g in groups:
-            rec[f"BSS_vs_wet_spell[{g}]"] = 1 - brier(yv, P[f"p_{g}"]) / bs_ws
-        cost = f"cost_lambda{C.FALSE_ONSET_COST_DAYS}"
-        sc = {}
-        for k in sr:
-            S_ = pd.concat([sr_by_year[k][y] for y in ys])
-            sc[k] = s = stopping_scores(S_, lams=[C.FALSE_ONSET_COST_DAYS])
-            for key in ("false_onset_rate", "MAE_days", "mean_days_late", cost):
-                rec[f"{key}[{k}]"] = s[key]
-        for g in groups:  # paired differences vs the baseline (same resampled years)
-            for key in ("false_onset_rate", "MAE_days", cost):
-                rec[f"{key}_minus_baseline[{g}]"] = sc[g][key] - sc[BASELINE][key]
-        recs.append(rec)
-    B = pd.DataFrame(recs)
+    S = Decisions(oof, seasons)
+    years = np.unique(S.year)
+    ny = len(years)
+    W = np.stack([np.bincount(rng.integers(0, ny, ny), minlength=ny) for _ in range(n)]).astype(float)
+    yi = np.searchsorted(years, S.year)
+    pols = policies(oof, S, groups, thresholds=(thr,))
+    keep = [BASELINE, "wait7", CONFIRM] + [f"{g}@{thr}" for g in groups] + [f"{FULL}@{thr}|{ONCE}"]
+    est = {}
+    for name in keep:
+        parts = season_parts(S.outcome(pols[name]), S)
+        sums = {k: np.bincount(yi, weights=v, minlength=ny) for k, v in parts.items()}
+        for sc in BOOT_SCORES:
+            a, b = RATIOS[sc]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                est[f"{sc}[{name}]"] = (W @ sums[a]) / (W @ sums[b])
+    c0 = oof[oof["c"] == 0]
+    cyi = np.searchsorted(years, c0["year"].to_numpy())
+    yv = c0["y"].to_numpy()
+    den = W @ np.bincount(cyi, weights=(1.0 - yv) ** 2, minlength=ny)
+    for g in groups:
+        num = W @ np.bincount(cyi, weights=(c0[f"p_{g}"].to_numpy() - yv) ** 2, minlength=ny)
+        est[f"BSS_c0[{g}]"] = 1 - num / den
+    for g in groups:
+        for sc in ("false_onset_rate", "mean_delay_days", "MAE_days"):
+            est[f"{sc}_minus_baseline[{g}@{thr}]"] = est[f"{sc}[{g}@{thr}]"] - est[f"{sc}[{BASELINE}]"]
+    for sc in ("false_onset_rate", "mean_delay_days", "mean_delay_correct", "backstop_rate"):
+        est[f"{sc}_reask_minus_once[{FULL}@{thr}]"] = (
+            est[f"{sc}[{FULL}@{thr}]"] - est[f"{sc}[{FULL}@{thr}|{ONCE}]"])
+        est[f"{sc}_full_minus_obs[{thr}]"] = est[f"{sc}[{FULL}@{thr}]"] - est[f"{sc}[climo+obs@{thr}]"]
+    B = pd.DataFrame(est)
     return B.quantile([0.025, 0.5, 0.975]).T.rename(columns={0.025: "lo", 0.5: "median", 0.975: "hi"})
 
 
-def per_woreda_bss(oof: pd.DataFrame, group: str, pcodes) -> pd.DataFrame:
-    pre = oof[oof["pre_onset"]]
+def per_woreda_bss(oof: pd.DataFrame, group: str, pcodes, c: int = 0) -> pd.DataFrame:
+    d = oof[oof["c"] == c]
     rows = []
-    for ip, g in pre.groupby("ip"):
+    for ip, g in d.groupby("ip"):
         y = g["y"].to_numpy()
-        bs_ws = brier(y, 1.0)
+        bs_yes = brier(y, 1.0)
         rows.append({
             "pcode": pcodes[ip], "n": len(y), "base_rate": y.mean(),
-            "BSS_vs_wet_spell": 1 - brier(y, g[f"p_{group}"]) / bs_ws if bs_ws > 0 else np.nan,
+            "BSS_vs_always_yes": 1 - brier(y, g[f"p_{group}"]) / bs_yes if bs_yes > 0 else np.nan,
         })
     return pd.DataFrame(rows)
 
 
-def rule_names(oof: pd.DataFrame, group: str) -> list[str]:
-    """Alternative rules stored as thr_{group}__{rule} columns."""
-    pre = f"thr_{group}__"
-    return [c[len(pre):] for c in oof.columns if c.startswith(pre)]
-
-
-def evaluate_all(oof: pd.DataFrame, groups=tuple(F.GROUPS)) -> dict:
-    pre = oof[oof["pre_onset"]]
-    S = Seasons(oof)
-    out = {"probabilistic_pre_onset": {}, "probabilistic_all_wet_days": {}, "stopping_rule": {},
-           "stopping_rule_variants": {}}
-    for g in groups:
-        out["probabilistic_pre_onset"][g] = prob_scores(pre, g)
-        out["probabilistic_all_wet_days"][g] = prob_scores(oof, g)
-        out["stopping_rule"][g] = stopping_scores(simulate_stopping_rule(oof, g, seasons=S))
-        for r in rule_names(oof, g):
-            out["stopping_rule_variants"][f"{g} | {r}"] = stopping_scores(
-                simulate_stopping_rule(oof, g, r, seasons=S))
-    out["stopping_rule"][BASELINE] = stopping_scores(simulate_stopping_rule(oof, None, seasons=S))
+def row_summary(oof: pd.DataFrame, S: Decisions | None = None) -> dict:
+    by_c = oof.groupby("c")["y"].agg(["size", "mean"])
+    out = {"n_rows": len(oof), "n_woreda_years": int(oof.groupby(["year", "ip"]).ngroups),
+           "rows_by_c": {int(k): int(v) for k, v in by_c["size"].items()},
+           "base_rate_by_c": {int(k): float(v) for k, v in by_c["mean"].items()},
+           "base_rate_all": float(oof["y"].mean())}
+    if S is not None:  # all woreda-years scored by the stopping rule, incl. those without a wet spell
+        out["n_woreda_years_scored"] = int(S.n)
+        out["n_woreda_years_no_wet_spell"] = int(S.n - S.n_with_rows)
     return out
+
+
+def evaluate_all(oof: pd.DataFrame, groups=tuple(F.GROUPS),
+                 seasons: pd.DataFrame | None = None) -> tuple[dict, dict]:
+    """Metrics dict plus tables (trade-off curve, season outcomes, precision by band).
+
+    Pass ``seasons`` (``season_grid``) so that woreda-years without a wet spell
+    count in the stopping-rule denominators.
+    """
+    S = Decisions(oof, seasons)
+    pols = policies(oof, S, groups)
+    out = {"rows": row_summary(oof, S),
+           "probabilistic": prob_by_checkpoint(oof, groups),
+           "calibration_by_c": calibration_by_c(oof, groups),
+           "stopping_rule": {name: stopping_scores(S.outcome(d), S) for name, d in pols.items()},
+           "headline_threshold": C.HEADLINE_THRESHOLD,
+           "fixed_thresholds": list(C.FIXED_THRESHOLDS)}
+    head = f"{FULL}@{C.HEADLINE_THRESHOLD}"
+    prec = {name: precision_by_band(S.outcome(pols[name]), S)
+            for name in (head, f"{head}|{ONCE}", BASELINE, "wait7")}
+    out["precision_by_c_band"] = {k: v.to_dict(orient="records") for k, v in prec.items()}
+    tables = {"tradeoff_curve": tradeoff_curve(oof, groups, S),
+              "season_outcomes": season_outcomes(oof, S, pols)}
+    return out, tables

@@ -15,14 +15,22 @@ FEATURES_FILE = PROCESSED_DIR / "features.parquet"
 # Override with SR2_OUTPUT_DIR to keep experiment runs apart (e.g. outputs/experiments/x).
 OUTPUT_DIR = Path(os.environ.get("SR2_OUTPUT_DIR", ROOT / "outputs")).resolve()
 
-AIFS_DIR = Path("/net/monsoon/cfurlong/stopping_rule2_variants/v1_aifs_ens_direct")
+# Local copy of /net/monsoon/cfurlong/stopping_rule2_variants/v1_aifs_ens_direct (md5-verified 2026-12-16).
+# /net/monsoon is read-only legacy storage that compute nodes no longer mount.
+AIFS_DIR = DATA_DIR / "aifs_ens_direct"
 AIFS_PATTERN = "ens_woreda_{year}.npz"
 
 PCODE_FIELD = "adm3_pcode"
 
 # --- Onset definition -------------------------------------------------------
+# Aligned with ROMP's observed onset (momp.stats.detect.detect_observed_onset, with
+# wet_init = 1, wet_spell = 3, wet_threshold = 20, dry_spell = 7, dry_extent = 23):
+# every wet-spell day has at least WET_DAY_MM and the 3-day total is strictly greater
+# than WET_SPELL_MM. Because the wet days cannot be dry, ROMP's dry_extent = 23 checks
+# exactly the watch window t+3..t+23 used here.
 WET_SPELL_DAYS = 3
 WET_SPELL_MM = 20.0
+WET_DAY_MM = 1.0  # each wet-spell day needs at least this (ROMP wet_init)
 DRY_DAY_MM = 1.0
 DRY_SPELL_DAYS = 7
 CHECK_DAYS = 21  # days after the wet spell that must contain no dry spell
@@ -50,26 +58,32 @@ AIFS_LEAD_OFFSET = 0
 CLIM_HALF_WINDOW = 15  # +/- days for smoothing climatology along the season
 
 # --- Model ------------------------------------------------------------------
-INNER_FOLDS = 5
-# Training sample: wet-spell days on/before the true onset, plus wet-spell days
-# 1..POST_ONSET_TRAIN_DAYS after it. 0 = pre-onset only (runs 1-2);
-# SEASON_LEN = every wet-spell day of the season (run 3: whether a day is
-# "pre-onset" cannot be known at decision time, and training only on those days
-# made the model reject the wet days that follow a true onset).
-POST_ONSET_TRAIN_DAYS = SEASON_LEN
+CAL_FOLDS = 5  # year-grouped folds for isotonic calibration (CalibratedClassifierCV)
+
+# --- Checkpoints (re-asking a wet spell) ------------------------------------
+# A wet spell starting on t is first asked on D = t + DECISION_LAG (checkpoint
+# c = 0). While its watch window t+3..t+23 has no observed 7-day dry spell it
+# stays "alive" and is asked again on D = t+3+c, with c clean watch days
+# banked (observed) and the remaining 21-c days forecast. Observation alone
+# settles the onset once no 7-day dry spell can still fit in the window
+# (c >= 15 + trailing dry days, at the latest c = CHECK_DAYS when the window is
+# fully observed); the onset is then confirmed without a forecast (the
+# observational backstop).
+MAX_CHECKPOINT = CHECK_DAYS - 1  # last forecast-based ask: c = 20
+# Checkpoints from here on share one model (horizon-free inputs plus checkpoint
+# indicators; see features.TAIL_FEATURES): most onsets are settled by observation
+# from c = 15 on, leaving few rows (c = 18-20: ~1,200 in all).
+POOLED_TAIL_FROM = 18
+REPORT_CHECKPOINTS = (0, 3, 7, 10)  # c = 0 is the main verification; 3/7/10 separately
 
 # --- Stopping rule ----------------------------------------------------------
-# Season cost of a rule = lambda * false onset + days late, averaged over
-# woreda-years (never declared = declared on the last season day). lambda is
-# "how many days late one false onset is worth"; it is a user judgement, so
-# rules are tuned and reported for several values.
-FALSE_ONSET_COST_DAYS_GRID = (7, 14, 30, 60)
-FALSE_ONSET_COST_DAYS = 30  # lambda used for the primary rule and the bootstrap
-# Threshold multiplier per earlier rejected wet spell (threshold * decay**k).
-RULE_DECAYS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
-# Rule written to thr_{group} / the final model: "pss" (max PSS on pre-onset
-# inner-CV predictions, runs 1-2), "cost{lam}" (constant threshold minimizing the
-# season cost) or "cost{lam}_decay" (threshold and decay minimizing it).
-PRIMARY_RULE = "cost30"
+# Declare onset at the first decision row with calibrated P(onset) >= theta.
+# Thresholds are fixed probability levels, not tuned on data.
+FIXED_THRESHOLDS = (0.5, 0.6, 0.7, 0.8, 0.9)
+HEADLINE_THRESHOLD = 0.7
+# Observation-only comparator: declare the earliest alive wet spell once it
+# has banked k clean watch days, or when observation settles it if sooner
+# (k = 0 is the wet-spell baseline; k = 21 means only on observational settlement).
+WAIT_DAYS = (0, 3, 7, 10, 14, 21)
 N_BOOTSTRAP = 1000
 RANDOM_SEED = 42
