@@ -208,7 +208,7 @@ def build(d) -> str:
 <div class="tiles">
   <div class="tile"><div class="label">False-onset rate (p ≥ {THR})</div>
     <div class="value">{pct(s_head['false_onset_rate'], 1)}</div>
-    <div class="sub">vs {pct(s_base['false_onset_rate'], 1)} for the wet-spell baseline (difference 95% CI {ci_diff(f'false_onset_rate_minus_baseline[{HEAD}]', 100, 1, ' pp')})</div></div>
+    <div class="sub">vs {pct(s_base['false_onset_rate'], 1)} for the wet-spell baseline{f" (difference 95% CI {ci_diff(f'false_onset_rate_minus_baseline[{HEAD}]', 100, 1, ' pp')})" if ci else ""}</div></div>
   <div class="tile"><div class="label">Decision delay of correct declarations</div>
     <div class="value">{num(s_head['mean_delay_correct'], 1)} d</div>
     <div class="sub">mean (median {num(s_head['median_delay_correct'], 0)} d) after the earliest possible call; declared dates are never late</div></div>
@@ -365,12 +365,15 @@ def build(d) -> str:
         return float(r[col].iloc[0]) if len(r) else np.nan
 
     def bk_ci(sub, fc, ref="EE_c"):
-        return (f"{num(bk(sub, fc, f'BSS_vs_{ref}'), 2)} ({num(bk(sub, fc, f'BSS_vs_{ref}_lo'), 2)}–"
-                f"{num(bk(sub, fc, f'BSS_vs_{ref}_hi'), 2)})")
+        v, lo = num(bk(sub, fc, f'BSS_vs_{ref}'), 2), bk(sub, fc, f'BSS_vs_{ref}_lo')
+        if not np.isfinite(lo):  # bootstrap off
+            return v
+        return f"{v} ({num(lo, 2)}–{num(bk(sub, fc, f'BSS_vs_{ref}_hi'), 2)})"
 
     subs = [f"c={k}" for k in C.REPORT_CHECKPOINTS] + ["all"]
     t_base = ""
     if len(bsk):
+        has_bci = bool(bsk.get("BSS_vs_EE_c_lo", pd.Series(dtype=float)).notna().any())
         tb = pd.DataFrame({
             "Rows": [f"{int(bk(x, 'static', 'n')):,}" for x in subs],
             "Onset share": [pct(bk(x, "static", "base_rate"), 1) for x in subs],
@@ -380,12 +383,12 @@ def build(d) -> str:
             "BSS vs static: EE": [num(bk(x, "EE_c", "BSS_vs_static"), 2) for x in subs],
             "BSS vs static: full": [num(bk(x, G_FULL, "BSS_vs_static"), 2) for x in subs],
             "BSS vs EE: climatology model": [bk_ci(x, G_CLIMO) for x in subs],
-            "BSS vs EE: full (95% CI)": [bk_ci(x, G_FULL) for x in subs],
+            "BSS vs EE: full" + (" (95% CI)" if has_bci else ""): [bk_ci(x, G_FULL) for x in subs],
         }, index=[x.replace("c=", "c = ").replace("all", "All rows") for x in subs])
         tb.index.name = "Rows scored"
         t_base = table(tb, caption="Brier scores of the static and EE climatologies and of the models, and skill against each. "
                        "EE is taken at the row's checkpoint (it equals the c = 0 EE up to c = 6, since no spell can fail before c = 7). "
-                       "CIs: year-block bootstrap.")
+                       + ("CIs: year-block bootstrap." if has_bci else ""))
     re_ = d.get("run_ee")
     ee_txt = ""
     if re_ and HEAD in re_["stopping_rule"]:
@@ -489,10 +492,11 @@ def build(d) -> str:
 
     final = d["final"]
     bw = d["by_woreda"]
-    defined = bw["BSS_vs_always_yes"].notna()
+    defined = bw["BSS_vs_EE"].notna()
     n_undef = int((~defined).sum())
-    n_pos_bss = (bw.loc[defined, "BSS_vs_always_yes"] > 0).mean()
+    n_pos_bss = (bw.loc[defined, "BSS_vs_EE"] > 0).mean()
     n_pos_gain = (bw.loc[defined, "AIFS_gain"] > 0).mean()
+    med_bss = float(bw.loc[defined, "BSS_vs_EE"].median())
     ap = d["aifs_period"]
     t_ap = table(ap, {c: (lambda x: pct(x, 1)) if c.startswith("False") else (lambda x: num(x, 3)) for c in ap.columns},
                  caption="AIFS gain split by the years AIFS ENS was trained on (ERA5 1979–2017, IFS analyses 2016–2023). "
@@ -548,7 +552,7 @@ def build(d) -> str:
   watch window (15 to {C.CHECK_DAYS} clean days; {num(s_conf['mean_delay_correct'], 1)} on average).
   So a declaration is either the true onset or an earlier false start: never a later wet spell. What remains of lateness is <b>decision delay</b>,
   the number of clean days the rule waits before declaring the true onset.</li>
-  <li><b>Headline rule (full model, p ≥ {THR}):</b> false onsets in {pct(s_head['false_onset_rate'], 1)} of woreda-years (95% CI {ci_txt(f'false_onset_rate[{HEAD}]', lambda x: pct(x, 1))}),
+  <li><b>Headline rule (full model, p ≥ {THR}):</b> false onsets in {pct(s_head['false_onset_rate'], 1)} of woreda-years{f" (95% CI {ci_txt(f'false_onset_rate[{HEAD}]', lambda x: pct(x, 1))})" if ci else ""},
   against {pct(s_base['false_onset_rate'], 1)} for the wet-spell baseline. The true onset is declared at c = 0 in {pct(s_head['declared_by_c0'])} of onset years,
   within a week in {pct(s_head['declared_by_c7'])}, and after a mean delay of {num(s_head['mean_delay_correct'], 1)} days (median {num(s_head['median_delay_correct'], 0)}).
   The mean onset-date error falls from {num(s_base['MAE_days'], 1)} to {num(s_head['MAE_days'], 1)} days, and all of it comes from false onsets. {run3_txt}</li>
@@ -609,7 +613,7 @@ waiting for <b>confirmation by observation</b> alone has no false onsets and a m
 <thead><tr><th class="l">Source</th><th class="l">Use</th><th class="l">Details</th></tr></thead>
 <tbody>
 <tr><th class="l">CHIRPS v3.0 daily</th><td class="l">Labels, climatology, realtime observations</td>
-<td class="l">0.25° grid (CDO remapcon), 1998–2025 (2025 to Oct 31). Aggregated to woredas using the area of each
+<td class="l">0.25° grid (CDO remapcon), 1998–2026 (2026 to Nov 30; Mar 1–Oct 31 of each year is used). Aggregated to woredas using the area of each
 grid cell inside the woreda. On a check of large woredas, this agrees with a cell-centre mask at r ≈ 0.997–0.998. A woreda averages about 4 cells.</td></tr>
 <tr><th class="l">AIFS ENS reforecasts</th><td class="l">Forecast features</td>
 <td class="l">Already aggregated to woredas. 30 inits per year (May 1–Aug 25; at most 6 days apart), 25 members, leads 0–30 days, 2000–2024.</td></tr>
@@ -628,7 +632,9 @@ Forecast dry days use the same 1 mm threshold as the onset definition, with no b
 <h2>4. Method</h2>
 <h3>Decision rows</h3>
 <ul>
-  <li>Each woreda-year contributes at most one row per decision day: the earliest alive wet spell and its checkpoint. Rows stop on the day observation
+  <li>Each woreda-year contributes one row for every decision day on which some wet spell is still alive, so it has many rows. A row is the earliest
+  alive wet spell on that day and its checkpoint. A false start gives <i>y</i> = 0 rows on every day it is alive; once observation kills it, the next
+  alive spell takes over. Rows stop on the day observation
   settles the true onset, so every row's spell is on or before T*, its outcome is still uncertain, and the target is simply <i>y</i> = 1 if the spell is T*.</li>
   <li>That gives {rows_info['n_rows']:,} rows in {rows_info['n_woreda_years']:,} woreda-years (2000–2024); {pct(rows_info['base_rate_all'], 1)} of them ask about the true onset.
   {f"The other {no_wet} woreda-years had no wet spell at all; the stopping-rule scores count them as correct silences. " if no_wet else ""}Rows are built only from what is observable on <i>D</i>, so they are the cases an operational system would meet.</li>
@@ -655,7 +661,7 @@ Forecast dry days use the same 1 mm threshold as the onset definition, with no b
   A single model pooled over all checkpoints was tried first: dominated by the many late-checkpoint rows, it ranked the c = 0 cases worse than climatology alone.</li>
   <li><b>Calibration:</b> isotonic, with <code>CalibratedClassifierCV</code> over {C.CAL_FOLDS} year-grouped folds, so probabilities can be read against fixed thresholds.
   No threshold is tuned: θ ∈ {{{", ".join(str(t) for t in C.FIXED_THRESHOLDS)}}} are fixed in advance, with θ = {THR} as the headline.</li>
-  <li><b>Validation:</b> leave-one-year-out cross-validation over 2000–2024. Climatology for a row from year <i>y</i> leaves out both <i>y</i> and the test year. The EE baseline uses the decision rows of every CHIRPS year 1998–2025 (no AIFS needed).</li>
+  <li><b>Validation:</b> leave-one-year-out cross-validation over 2000–2024. Climatology for a row from year <i>y</i> leaves out both <i>y</i> and the test year. The EE baseline uses the decision rows of every CHIRPS year 1998–2026 (no AIFS needed).</li>
   <li><b>Operational model:</b> the same per-checkpoint models fitted on all years ({final['calibration']} calibration, {len(final['features'])} features;
   the c = {C.POOLED_TAIL_FROM}–{C.MAX_CHECKPOINT} model uses {len(final['model'].tail_cols)} of them plus checkpoint indicators).</li>
 </ul>
@@ -681,7 +687,7 @@ forecasts the training years' share of onsets among the rows at the same checkpo
 <h3>5.3 Against static and evolving-expectations climatology</h3>
 <p>Aitken et al. (2026, arXiv:2603.07893) argue that a forecast should be judged against what users already know without it. For onset, that means an
 <b>evolving-expectations (EE)</b> climatology that conditions on onset not having happened yet, rather than a <b>static</b> climatology that does not.
-Both are adapted here to the question each row asks (is this spell the onset?), from CHIRPS 1998–2025 leaving out the row's year, with ±15-day smoothing:</p>
+Both are adapted here to the question each row asks (is this spell the onset?), from CHIRPS 1998–2026 leaving out the row's year, with ±15-day smoothing:</p>
 <ul>
   <li><b>Static:</b> onsets as a share of all new wet spells near day t (first day of a run of wet-spell days), including those after that year's onset.
   Late in the season it assumes onset has probably happened already, so its mean forecast is {pct(bk('c=0', 'static', 'mean_p'))} at c = 0 against an onset share of {pct(bk('c=0', 'static', 'base_rate'))}.</li>
@@ -722,10 +728,11 @@ earlier rejections is a selected case: the spell had to fall short before crossi
 of the time at p ≥ {THR}. The season-level precision of the rule ({pct(s_head['precision'], 0)}) is what a user experiences.</p>
 
 <h3>5.6 Spatial skill and delay</h3>
-{figure("maps.png", "Maps", f"Left: per-woreda BSS of the full model at c = 0 against always-yes (positive in {pct(n_pos_bss)} of the woredas where it is defined). "
+{figure("maps.png", "Maps", f"Left: per-woreda BSS of the full model at c = 0 against the EE climatology of §5.3 (median {num(med_bss, 2)}; positive in {pct(n_pos_bss)} of woredas). "
         f"Middle: change in that BSS from adding AIFS (positive in {pct(n_pos_gain)}). Right: mean decision delay of correctly declared onsets at p ≥ {THR}. "
-        f"Hatched: {n_undef} woredas where every c = 0 row was the onset, so always-yes is perfect and BSS is undefined. "
-        "Where nearly every first ask is the onset, the baseline's Brier score is tiny and BSS becomes unstable.")}
+        + (f"Hatched: {n_undef} woredas where every c = 0 row was the onset. EE learns a near-certain yes there, so its Brier score is close to zero "
+           "and BSS is not shown. " if n_undef else "")
+        + "Each woreda has about 30 first asks, so values near zero are within noise.")}
 
 <h3>5.7 Model coefficients</h3>
 {figure("coefficients.png", "Coefficient plot", "Standardized coefficients of the full model at c = 0 and c = 10, across CV folds.")}
@@ -777,7 +784,7 @@ The calibrated probabilities are unaffected, but no single coefficient should be
   <li><b>Season window:</b> searching only from May 1 means {pct(may1)} of onset woreda-years have T* on May 1; in {pct(d['april_given_may1'])} of these the criteria were already met in the second half of April.</li>
   <li><b>Fixed thresholds across checkpoints:</b> the same θ applies at every checkpoint. Because re-asks are repeated chances, the season-level false-onset rate is
   higher than a per-row reading of θ suggests (Section 5.5).</li>
-  <li><b>Correlated woredas:</b> woredas within a year are spatially correlated, so the year-block bootstrap (25 independent seasons) is the honest measure of uncertainty.</li>
+  <li><b>Correlated woredas:</b> woredas within a year are spatially correlated, so the year-block bootstrap (25 independent seasons) is the honest measure of uncertainty.{"" if ci else " The bootstrap is switched off in this run (<code>config.BOOTSTRAP</code>), so no confidence intervals are shown."}</li>
 </ul>
 {t_ap}
 </section>

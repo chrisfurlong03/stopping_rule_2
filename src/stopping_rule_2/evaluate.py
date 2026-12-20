@@ -87,13 +87,15 @@ BASELINES = {"static": "clim_p_static", "EE": "clim_p_ee", "EE_c": "clim_p_ee_c"
 
 
 def baseline_skill(oof: pd.DataFrame, groups, checkpoints=C.REPORT_CHECKPOINTS,
-                   n=C.N_BOOTSTRAP, seed=C.RANDOM_SEED) -> list[dict]:
+                   n=C.N_BOOTSTRAP, seed=C.RANDOM_SEED, ci: bool = C.BOOTSTRAP) -> list[dict]:
     """Brier score of the baselines and models, and BSS against static climatology and
-    against EE at the row's checkpoint (EE_c), with year-block bootstrap 95% CIs."""
+    against EE at the row's checkpoint (EE_c), with year-block bootstrap 95% CIs if ``ci``
+    (otherwise the ``_lo``/``_hi`` columns are NaN)."""
     rng = np.random.default_rng(seed)
     years = np.unique(oof["year"])
     ny = len(years)
-    W = np.stack([np.bincount(rng.integers(0, ny, ny), minlength=ny) for _ in range(n)]).astype(float)
+    W = (np.stack([np.bincount(rng.integers(0, ny, ny), minlength=ny) for _ in range(n)]).astype(float)
+         if ci else np.zeros((0, ny)))
     cols = {**BASELINES, **{g: f"p_{g}" for g in groups}}
     subsets = [(f"c={k}", oof["c"] == k) for k in checkpoints] + [("all", np.ones(len(oof), bool))]
     recs = []
@@ -110,7 +112,7 @@ def baseline_skill(oof: pd.DataFrame, groups, checkpoints=C.REPORT_CHECKPOINTS,
             for ref in ("static", "EE_c"):
                 b = 1 - boot[k] / boot[ref]
                 r[f"BSS_vs_{ref}"] = 1 - sse[k].sum() / sse[ref].sum()
-                r[f"BSS_vs_{ref}_lo"], r[f"BSS_vs_{ref}_hi"] = (np.nan, np.nan) if k == ref else (
+                r[f"BSS_vs_{ref}_lo"], r[f"BSS_vs_{ref}_hi"] = (np.nan, np.nan) if k == ref or not ci else (
                     float(np.quantile(b, 0.025)), float(np.quantile(b, 0.975)))
             recs.append(r)
     return recs
@@ -447,14 +449,18 @@ def bootstrap(oof: pd.DataFrame, groups, n=C.N_BOOTSTRAP, seed=C.RANDOM_SEED,
 
 
 def per_woreda_bss(oof: pd.DataFrame, group: str, pcodes, c: int = 0) -> pd.DataFrame:
+    """BSS of ``group`` per woreda on the rows at checkpoint ``c``, against EE at that checkpoint.
+
+    NaN where every row was the onset: EE then learns a near-certain yes, its Brier score is
+    near zero and the ratio is meaningless (BSS around -100 for a model with BS 0.09)."""
     d = oof[oof["c"] == c]
     rows = []
     for ip, g in d.groupby("ip"):
         y = g["y"].to_numpy()
-        bs_yes = brier(y, 1.0)
+        bs_ee = brier(y, g[BASELINES["EE_c"]].to_numpy())
         rows.append({
             "pcode": pcodes[ip], "n": len(y), "base_rate": y.mean(),
-            "BSS_vs_always_yes": 1 - brier(y, g[f"p_{group}"]) / bs_yes if bs_yes > 0 else np.nan,
+            "BSS_vs_EE": 1 - brier(y, g[f"p_{group}"]) / bs_ee if bs_ee > 0 and not y.all() else np.nan,
         })
     return pd.DataFrame(rows)
 
@@ -472,7 +478,7 @@ def row_summary(oof: pd.DataFrame, S: Decisions | None = None) -> dict:
 
 
 def evaluate_all(oof: pd.DataFrame, groups=tuple(F.GROUPS),
-                 seasons: pd.DataFrame | None = None) -> tuple[dict, dict]:
+                 seasons: pd.DataFrame | None = None, ci: bool = C.BOOTSTRAP) -> tuple[dict, dict]:
     """Metrics dict plus tables (trade-off curve, season outcomes, precision by band).
 
     Pass ``seasons`` (``season_grid``) so that woreda-years without a wet spell
@@ -483,7 +489,7 @@ def evaluate_all(oof: pd.DataFrame, groups=tuple(F.GROUPS),
     out = {"rows": row_summary(oof, S),
            "probabilistic": prob_by_checkpoint(oof, groups),
            "calibration_by_c": calibration_by_c(oof, groups),
-           "baseline_skill": baseline_skill(oof, groups),
+           "baseline_skill": baseline_skill(oof, groups, ci=ci),
            "stopping_rule": {name: stopping_scores(S.outcome(d), S) for name, d in pols.items()},
            "headline_threshold": C.HEADLINE_THRESHOLD,
            "fixed_thresholds": list(C.FIXED_THRESHOLDS)}

@@ -44,7 +44,7 @@ ARRAY_START = (3, 1)  # Mar 1, fixed 61 days before May 1 (leap-safe)
 ARRAY_START_OFFSET = -61
 ARRAY_END = (10, 31)
 
-CHIRPS_YEARS = list(range(1998, 2026))  # climatology years (2025 ends Oct 31)
+CHIRPS_YEARS = list(range(1998, 2027))  # climatology years (2026 ends Nov 30; only to Oct 31 is used)
 MODEL_YEARS = list(range(2000, 2025))  # years with AIFS reforecasts
 
 # Decision is made on D = t + DECISION_LAG (the day after the wet spell ends)
@@ -85,5 +85,7 @@ HEADLINE_THRESHOLD = 0.7
 # has banked k clean watch days, or when observation settles it if sooner
 # (k = 0 is the wet-spell baseline; k = 21 means only on observational settlement).
 WAIT_DAYS = (0, 3, 7, 10, 14, 21)
+# Year-block bootstrap CIs: off for now. `stopping-rule-2 evaluate --bootstrap` turns them on.
+BOOTSTRAP = False
 N_BOOTSTRAP = 1000
 RANDOM_SEED = 42

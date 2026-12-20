@@ -392,8 +392,8 @@ def maps_figure(oof, so, pcodes, name=f"{FULL}@{HEAD}"):
 
     full = E.per_woreda_bss(oof, FULL, pcodes)
     noaifs = E.per_woreda_bss(oof, "climo+obs", pcodes)
-    tab = full.merge(noaifs[["pcode", "BSS_vs_always_yes"]], on="pcode", suffixes=("", "_no_aifs"))
-    tab["AIFS_gain"] = tab["BSS_vs_always_yes"] - tab["BSS_vs_always_yes_no_aifs"]
+    tab = full.merge(noaifs[["pcode", "BSS_vs_EE"]], on="pcode", suffixes=("", "_no_aifs"))
+    tab["AIFS_gain"] = tab["BSS_vs_EE"] - tab["BSS_vs_EE_no_aifs"]
     a = so[so["policy"] == name]
     d = a[a["true_onset"] >= 0]
     ok = d["outcome"].isin(["correct_call", "backstop"])
@@ -405,8 +405,8 @@ def maps_figure(oof, so, pcodes, name=f"{FULL}@{HEAD}"):
     w = Ch.load_woredas().merge(tab, on="pcode", how="left")
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 5.4))
     panels = [
-        ("BSS_vs_always_yes", "BSS at c = 0 vs always-yes (full model)", DIVERGING, TwoSlopeNorm(0, -1, 1)),
-        ("AIFS_gain", "BSS gain at c = 0 from adding AIFS", DIVERGING, TwoSlopeNorm(0, -0.3, 0.3)),
+        ("BSS_vs_EE", "BSS at c = 0 vs EE climatology (full model)", DIVERGING, TwoSlopeNorm(0, -0.5, 0.5)),
+        ("AIFS_gain", "BSS gain vs EE at c = 0 from adding AIFS", DIVERGING, TwoSlopeNorm(0, -0.3, 0.3)),
         ("mean_delay_correct", f"Mean decision delay, p ≥ {HEAD} (days)", BLUES,
          matplotlib.colors.Normalize(0, max(5.0, float(np.nanpercentile(tab["mean_delay_correct"], 98))))),
     ]
@@ -421,11 +421,12 @@ def maps_figure(oof, so, pcodes, name=f"{FULL}@{HEAD}"):
         cb.ax.tick_params(color=AXIS, labelcolor=INK2)
         ax.set_title(title, fontsize=11)
         ax.set_axis_off()
-    n_undef = int(tab["BSS_vs_always_yes"].isna().sum())
-    fig.text(0.01, 0.02, f"Hatched: BSS undefined ({n_undef} woredas where every c = 0 row was the onset, so "
-             "always-yes is perfect). Leave-one-year-out predictions; BSS on the c = 0 rows; delay over correctly "
-             "declared onset years.", color=INK2, fontsize=9)
-    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    n_undef = int(tab["BSS_vs_EE"].isna().sum())
+    fig.text(0.01, 0.02, f"Hatched: {n_undef} woredas where every c = 0 row was the onset, so there is nothing to forecast "
+             "and BSS is not shown.\nLeave-one-year-out predictions; BSS against the evolving-expectations climatology "
+             "on the c = 0 rows (about 30 per woreda, so values near 0 are noisy); delay over correctly declared onset years.",
+             color=INK2, fontsize=9)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
     _save(fig, "maps.png")
 
 
@@ -469,7 +470,7 @@ def _grouped_bars(ax, tab, value, order, subsets, labels=None, ci=None, fmt="{:.
         xs = x + (i - (len(order) - 1) / 2) * w
         ax.bar(xs, v, w * 0.9, color=BASE_COLORS.get(k, SERIES.get(k)), edgecolor=SURFACE, lw=1,
                label=BASE_LABEL.get(k, LABEL.get(k, k)))
-        if ci:
+        if ci and np.isfinite(r[f"{ci}_lo"].to_numpy(dtype=float)).all():
             ax.errorbar(xs, v, yerr=[v - r[f"{ci}_lo"].to_numpy(), r[f"{ci}_hi"].to_numpy() - v], fmt="none",
                         ecolor=INK2, elinewidth=1, capsize=2)
         if labels is None or k in labels:
@@ -497,9 +498,11 @@ def baseline_figure(metrics, groups):
     _grouped_bars(axes[1], tab, "BSS_vs_static", ["EE_c"] + groups, subsets)
     axes[1].set_ylabel("BSS vs static climatology")
     axes[1].set_title("B  Skill against static climatology", loc="left")
+    has_ci = tab[tab["forecast"].isin(groups)]["BSS_vs_EE_c_lo"].notna().all()
     _grouped_bars(axes[2], tab, "BSS_vs_EE_c", groups, subsets, ci="BSS_vs_EE_c")
     axes[2].set_ylabel("BSS vs EE")
-    axes[2].set_title("C  Skill against the EE climatology (year-block bootstrap 95% CI)", loc="left")
+    axes[2].set_title("C  Skill against the EE climatology" + (" (year-block bootstrap 95% CI)" if has_ci else ""),
+                      loc="left")
     axes[2].set_xlabel("Rows scored (checkpoint c = clean watch days banked before the ask)")
     fig.tight_layout()
     _save(fig, "baseline_skill.png")

@@ -75,8 +75,9 @@ def cmd_evaluate(args):
     oof = pd.read_parquet(C.OUTPUT_DIR / "oof_predictions.parquet")
     base = F.load_base()
     seasons = E.season_grid(base["ch"], oof["year"].unique())  # incl. woreda-years without a wet spell
-    metrics, tables = E.evaluate_all(oof, seasons=seasons)
-    if not args.no_bootstrap:
+    boot = C.BOOTSTRAP if args.bootstrap is None else args.bootstrap
+    metrics, tables = E.evaluate_all(oof, seasons=seasons, ci=boot)
+    if boot:
         metrics["bootstrap_95ci"] = E.bootstrap(oof, list(F.GROUPS), seasons=seasons).to_dict(
             orient="index")
     with open(C.OUTPUT_DIR / "metrics.json", "w") as f:
@@ -119,11 +120,12 @@ def main() -> None:
     t = sub.add_parser("train", help="leave-one-year-out CV + final model")
     t.add_argument("--years", help="comma-separated subset of test years (smoke test)")
     e = sub.add_parser("evaluate", help="metrics + figures")
-    e.add_argument("--no-bootstrap", action="store_true")
+    e.add_argument("--bootstrap", action=argparse.BooleanOptionalAction, default=None,
+                   help="year-block bootstrap CIs (default: config.BOOTSTRAP, currently off)")
     e.add_argument("--no-plots", action="store_true")
     sub.add_parser("report", help="HTML report from the evaluation outputs")
     a = sub.add_parser("all", help="aggregate, features, train, evaluate, report")
-    a.set_defaults(years=None, no_bootstrap=False, no_plots=False)
+    a.set_defaults(years=None, bootstrap=None, no_plots=False)
     args = p.parse_args()
     if args.cmd == "all":
         for f in (cmd_aggregate, cmd_features, cmd_train, cmd_evaluate, cmd_report):
