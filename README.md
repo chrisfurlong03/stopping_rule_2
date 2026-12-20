@@ -79,4 +79,4 @@ The shapefile is the operational target region: **345 woredas** in 19 complete A
 - `report.html`: self-contained model and verification report.
 - `figures/`: reliability by checkpoint (c = 0/3/7/10, and c = 15–20 in `reliability_tail`), ROC at c = 0, forecasts by checkpoint, stopping-rule outcomes, trade-off, value of re-asking, delay histogram, results by year, maps (BSS, AIFS gain, delay) and coefficients, each with a CSV twin where it has data.
 - `analysis/`: pattern analyses of lateness (run 3, `lateness_old/`) and of delay and false onsets (this run, `delay_new/`).
-- `archive/`: earlier runs (`run1_doy_matched`, `run2_fixed1mm`, `run3_cod2025_346`, `run3_cod2021_345`); `experiments/`: run 3 training-window experiments and the comparison of c = 18–20 tail models (`tail_fix/`).
+- `archive/`: earlier runs (`run1_doy_matched`, `run2_fixed1mm`, `run3_cod2025_346`, `run3_cod2021_345`, `run4_ask_reask`: the old onset rule; `run3_romp_cod2021_345`: run 3 under the ROMP rule, used for the run 3 comparisons); `experiments/`: run 3 training-window experiments and the comparison of c = 18–20 tail models (`tail_fix/`).

@@ -264,7 +264,7 @@ def tradeoff_figure(curve: pd.DataFrame, metrics):
     _save(fig, "tradeoff.png")
 
 
-RUN3_CURVE = C.ROOT / "outputs" / "archive" / "run3_cod2021_345" / "tradeoff_curve.csv"
+RUN3_CURVE = C.ROOT / "outputs" / "archive" / "run3_romp_cod2021_345" / "tradeoff_curve.csv"
 
 
 def reask_figure(curve: pd.DataFrame, metrics):

@@ -260,8 +260,9 @@ def policies(oof: pd.DataFrame, S: Decisions, groups, thresholds=C.FIXED_THRESHO
 
     Every policy falls back on observational settlement (the backstop) when it
     accepts no row, so ``wait{k}`` declares at c = k or at settlement if sooner.
-    ``{g}@{thr}|once`` asks each wet spell only on its first row (c = 0 for
-    almost all spells; c = 6 for a spell first asked when an earlier one failed).
+    ``{g}@{thr}|once`` asks each wet spell only on its first row (c = 0 for every
+    spell under the ROMP onset rule; under the earlier rule a spell could first be
+    asked at c = 6, after an earlier spell failed).
     """
     c = S.c
     out = {BASELINE: np.ones(len(c), bool)}

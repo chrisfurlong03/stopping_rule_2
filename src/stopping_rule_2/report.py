@@ -34,7 +34,7 @@ HEAD, HEAD_ONCE = f"{G_FULL}@{THR}", f"{G_FULL}@{THR}|{E.ONCE}"
 AIFS_PERIODS = {"2000–2017 (ERA5 training years)": (2000, 2017),
                 "2018–2023 (IFS-analysis training years)": (2018, 2023),
                 "2024 (outside AIFS training)": (2024, 2024)}
-RUN3 = C.ROOT / "outputs" / "archive" / "run3_cod2021_345" / "metrics.json"
+RUN3 = C.ROOT / "outputs" / "archive" / "run3_romp_cod2021_345" / "metrics.json"
 
 
 # --------------------------------------------------------------------------
@@ -446,12 +446,18 @@ def build(d) -> str:
                          "2024 is a single season, so its numbers are noisy.")
     rq = d["reask"]
     no_wet = rows_info.get("n_woreda_years_no_wet_spell", 0)
+    by_c = rows_info["rows_by_c"]
+    # A spell can enter after c = 0 only if wet-spell days may be dry (not under the ROMP rule).
+    rows_entry = (f"At c = 0..5 the rows are the same {by_c['0']:,} first asks. At c = 6 blocked wet spells appear "
+                  "when an earlier spell dies, and from c = 7" if by_c["6"] > by_c["5"] else
+                  f"At c = 0..6 the rows are the same {by_c['0']:,} first asks: every wet spell is first asked at c = 0, "
+                  "because the dry spell that ends an earlier spell also lies in the watch window of any later one. From c = 7")
     on = seasons["true_onset"] >= 0
     may1 = float((seasons.loc[on, "true_onset"] == 0).mean())
 
     run3_txt = ""
     if r3:
-        run3_txt = (f"Run 3, which asked each wet spell once with a threshold tuned on a season cost, had {pct(r3['false_onset_rate'], 1)} false onsets "
+        run3_txt = (f"Run 3 (retrained under the same onset rule), which asked each wet spell once with a threshold tuned on a season cost, had {pct(r3['false_onset_rate'], 1)} false onsets "
                     f"and was {num(r3['mean_days_late'], 1)} days late on average (MAE {num(r3['MAE_days'], 1)} d)"
                     + (f"; its PSS-tuned rule had {pct(r3p['false_onset_rate'], 1)} false onsets but was {num(r3p['mean_days_late'], 1)} days late" if r3p else "")
                     + ".")
@@ -569,7 +575,7 @@ Forecast dry days use the same 1 mm threshold as the onset definition, with no b
   settles the true onset, so every row's spell is on or before T*, its outcome is still uncertain, and the target is simply <i>y</i> = 1 if the spell is T*.</li>
   <li>That gives {rows_info['n_rows']:,} rows in {rows_info['n_woreda_years']:,} woreda-years (2000–2024); {pct(rows_info['base_rate_all'], 1)} of them ask about the true onset.
   {f"The other {no_wet} woreda-years had no wet spell at all; the stopping-rule scores count them as correct silences. " if no_wet else ""}Rows are built only from what is observable on <i>D</i>, so they are the cases an operational system would meet.</li>
-  <li>At c = 0..5 the rows are the same {rows_info['rows_by_c']['0']:,} first asks. At c = 6 blocked wet spells appear when an earlier spell dies, and from c = 7
+  <li>{rows_entry}
   spells drop out as dry spells are observed; the survivors are increasingly likely to be the onset. From c = 15 most true onsets are settled by observation,
   so the last checkpoints hold mainly spells with a dry run in progress, and the share that are the onset falls again.</li>
 </ul>
